@@ -81,4 +81,20 @@
 | I-6 | Veto / rotation refunds give owner-affiliated entrants a free option | **Residual**: veto policy published (veto only on mismatch or key misuse, every veto logged) and the monitor alerts | runbook |
 | I-1 | Results signer is a hot key | **Open (accepted)**: mitigated by the veto window and the monitor; move to a KMS/HSM if volume grows | runbook |
 
-Additional gaps: the Finalized-event monitor runs inside the server (run an independent watcher too); rate limits are per process; the Safe is still 2-of-2 until moved to 2-of-3 with hardware keys (runbook); no independent external audit yet.
+
+
+## Round 2 re-review (head of security, `b568e2c`): verdict conditional GO for the code only, with the fixes below
+| ID | Finding | Status | Evidence |
+|---|---|---|---|
+| R2-M1 | A settled block that predates the create tx reads as "0 entrants" and marks a full paid tournament `refund/underfilled` (the e2e flake) | **Fixed** `c02c135`: `chainEntrants` throws (postpone) when the tournament is absent at the settled block; `tickLocked` postpones instead of refunding while verified joiners are missing; lease expiry uses the DB clock | `tournament-chain.test.ts`, `tournaments.test.ts`; fork e2e re-run with `anvil --block-time 2` |
+| R2-L1 | Mainnet `RESULT_DELAY` floor was 1 h | **Fixed** `e6c5cae`: at least 6 h on chain 137 | deploy script |
+| R2-L2 | The rate limiter trusted client-supplied IP headers; a missing header shared one bucket; the key table was cleared wholesale | **Fixed**: keys use the socket peer; a proxy header is honoured only when `TRUSTED_PROXY_HEADER` is set **and** the peer is in `TRUSTED_PROXY_IPS` (default loopback); `x-forwarded-for` uses the last hop; IPv6 by /64; oldest-first eviction. Deploy templates: Caddy overwrites `X-Real-IP`, node binds `127.0.0.1`. | `rate-limit.test.ts`; fork e2e spoof test (150 GETs with rotating spoofed headers from one socket get 429s) |
+| R2-L3 | Webhook fire-once; the cursor scanned to the head (reorg); the monitor is not independent | **Fixed (code)**: durable webhook delivery with exponential backoff (migration 0022), scans stop `TOURNEY_MONITOR_CONFIRMATIONS` behind the head (default 20), and `scripts/tourney-watcher.mjs` is an independent watcher (RPC + public API, own webhook retry, state file, exit codes). **Hosting the watcher is the owner's task.** | `tournament-monitor.test.ts`, `scripts/tourney-watcher.test.mjs`; fork e2e: the watcher flags the forged result |
+| R2-I1..I5 | claimCards without a `claimableAt` check (unreachable today), stranded cards for non-receiver wallets, session token in the query string, floor ignores card prizes, lease not renewed | **Accepted / documented** (no contract change after the audited build) | review report |
+
+### Items that are the owner's, not code
+1. Move the Safe from 2-of-2 to 2-of-3 with hardware keys (runbook), before the first paid tournament (L-7).
+2. Independent external audit (still recommended; this is internal review plus the head of security's review).
+3. Apply the proxy config on the droplet (re-run `deploy/host.sh`, reload Caddy, verify the node port is loopback only) and set `TRUSTED_PROXY_HEADER`.
+4. Host the independent watcher on another machine with a paging webhook and a dead-man's switch.
+5. Deploy the escrow (Safe-owned, fresh results signer, `RESULT_DELAY` ≥ 6 h) only after the above; nothing has been deployed or broadcast.
