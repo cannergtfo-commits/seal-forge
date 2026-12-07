@@ -89,9 +89,9 @@ export type ChainTournament = {
   winners: Address[];
 };
 
-export async function readChainTournament(chainTid: bigint, client = escrowClient(), cfg = escrowConfig()): Promise<ChainTournament | null> {
+export async function readChainTournament(chainTid: bigint, client = escrowClient(), cfg = escrowConfig(), blockNumber?: bigint): Promise<ChainTournament | null> {
   if (!cfg) return null;
-  const [t, split, cards, bonuses, winners] = (await client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "getTournament", args: [chainTid] })) as unknown as [
+  const [t, split, cards, bonuses, winners] = (await client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "getTournament", args: [chainTid], ...(blockNumber === undefined ? {} : { blockNumber }) })) as unknown as [
     Omit<ChainTournament, "split" | "cards" | "bonuses" | "winners">,
     readonly number[],
     ChainTournament["cards"],
@@ -161,9 +161,25 @@ export async function verifyJoinTx(hash: Hex, chainTid: bigint, player: string, 
   return { ok: false, error: "That transaction did not join this tournament from your wallet." };
 }
 
-export async function isEntrantOnChain(chainTid: bigint, player: string, client = escrowClient(), cfg = escrowConfig()): Promise<boolean> {
+export async function isEntrantOnChain(chainTid: bigint, player: string, client = escrowClient(), cfg = escrowConfig(), blockNumber?: bigint): Promise<boolean> {
   if (!cfg || !isAddress(player)) return false;
-  return (await client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "isEntrant", args: [chainTid, getAddress(player)] })) as boolean;
+  return (await client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "isEntrant", args: [chainTid, getAddress(player)], ...(blockNumber === undefined ? {} : { blockNumber }) })) as boolean;
+}
+
+/** Blocks behind the head treated as settled when the RPC does not serve the "finalized" tag. */
+export const SETTLE_DEPTH = 128n;
+
+/** A block that will not be reorged away: the RPC's "finalized" block, else head minus SETTLE_DEPTH. */
+export async function settledBlock(client: PublicClient): Promise<{ number: bigint; timestamp: bigint }> {
+  try {
+    const block = await client.getBlock({ blockTag: "finalized" });
+    if (block.number !== null) return { number: block.number, timestamp: block.timestamp };
+  } catch {
+    /* tag unsupported: fall back to a fixed depth */
+  }
+  const head = await client.getBlockNumber();
+  const block = await client.getBlock({ blockNumber: head > SETTLE_DEPTH ? head - SETTLE_DEPTH : 0n });
+  return { number: block.number ?? 0n, timestamp: block.timestamp };
 }
 
 /** Every wallet that joined on chain (source of truth when seeding a paid bracket). */
@@ -175,17 +191,21 @@ export async function chainEntrants(
   cfg = escrowConfig(env),
 ): Promise<string[]> {
   if (!cfg) return [];
-  // Cheap path: every recorded player was verified on chain, so if the counts agree there is nobody missing.
-  const onChain = await readChainTournament(chainTid, client, cfg);
+  // Read the entrant set only from a settled block whose timestamp is past startTime: joins close on chain at
+  // startTime, so from that block on the set can no longer change. Reading "latest" from a lagging RPC could
+  // miss a last-second join, seat a bracket without that paid entrant, and sign a result they cannot win.
+  const head = await settledBlock(client);
+  const onChain = await readChainTournament(chainTid, client, cfg, head.number);
   if (!onChain) throw new Error("tournament not found on chain");
+  if (head.timestamp < onChain.startTime) throw new Error("joins are not settled on chain yet");
   const known = (opts.known ?? []).map((w) => w.toLowerCase());
   if (known.length === onChain.joined) {
-    const checks = await Promise.all(known.map((w) => isEntrantOnChain(chainTid, w, client, cfg)));
+    const checks = await Promise.all(known.map((w) => isEntrantOnChain(chainTid, w, client, cfg, head.number)));
     if (checks.every(Boolean)) return known;
   }
   const floor = env.TOURNEY_FROM_BLOCK && /^\d+$/.test(env.TOURNEY_FROM_BLOCK) ? BigInt(env.TOURNEY_FROM_BLOCK) : 0n;
   const from = opts.fromBlock && opts.fromBlock > floor ? opts.fromBlock : floor;
-  const latest = await client.getBlockNumber();
+  const latest = head.number;
   const step = 9_000n;
   const out = new Set<string>();
   const event = TOURNEY_ABI.find((item) => item.type === "event" && item.name === "Joined")!;
@@ -194,6 +214,7 @@ export async function chainEntrants(
     const logs = await client.getLogs({ address: cfg.escrow, event: event as never, args: { id: chainTid } as never, fromBlock: start, toBlock: end });
     for (const log of logs as Array<{ args: { player?: string } }>) if (log.args.player) out.add(log.args.player.toLowerCase());
   }
+  if (out.size !== onChain.joined) throw new Error(`entrant scan found ${out.size} of ${onChain.joined} joins`);
   return [...out];
 }
 
