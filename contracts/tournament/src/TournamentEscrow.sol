@@ -124,6 +124,8 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     /// @notice Platform fee booked at finalize; credited to feesAccrued only once claims open.
     mapping(uint256 => uint256) public feeOf;
     mapping(uint256 => bool) public feeSettled;
+    /// @notice Bitmask of places whose token prize was claimed without its cards (claimTokensOnly); cards wait for claimCards.
+    mapping(uint256 => uint256) public cardsPending;
 
     bool private _acceptingCards;
 
@@ -132,6 +134,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     event Joined(uint256 indexed id, address indexed player, uint256 paid);
     event Finalized(uint256 indexed id, address[] winners, uint256 pool, uint256 hostTake, uint256 fee);
     event PrizeClaimed(uint256 indexed id, address indexed player, uint256 place, uint256 amount);
+    event CardsClaimed(uint256 indexed id, address indexed player, uint256 places);
     event BonusClaimed(uint256 indexed id, address indexed player);
     event HostClaimed(uint256 indexed id, address indexed creator, uint256 amount);
     event Refunded(uint256 indexed id, address indexed player, uint256 amount);
@@ -285,7 +288,9 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
             if (!cardContract[bonuses[i].nft] || bonuses[i].amountEach == 0 || bonuses[i].amountEach > 1_000) revert BadConfig();
         }
         if (cfg.buyIn == 0 && cfg.guaranteed == 0 && cards.length == 0 && bonuses.length == 0) revert BadConfig();
-        if (!cfg.buyInsToPool && cfg.buyIn > 0 && cfg.guaranteed == 0 && cards.length == 0) revert BadConfig(); // no prize at all
+        // Host-take mode (buy-ins go to the host): the host must guarantee at least what a minimum field pays in,
+        // so a dust prize can never keep the buy-ins (L-2). Card prizes do not count toward this floor.
+        if (!cfg.buyInsToPool && cfg.buyIn > 0 && cfg.guaranteed < uint256(cfg.buyIn) * cfg.minPlayers) revert BadConfig();
     }
 
     /* ------------------------------------------------------------------ cancel */
@@ -338,7 +343,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     ///         Only completes when resultDelay is 0 or the result is already past its review window.
     function finalizeAndClaim(uint256 id, address[] calldata winners, bytes calldata signature) external nonReentrant {
         if (_t[id].status == Status.Open) _finalize(id, winners, signature);
-        _claim(id);
+        _claim(id, true);
     }
 
     function _finalize(uint256 id, address[] calldata winners, bytes calldata signature) internal {
@@ -380,7 +385,28 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     /* ------------------------------------------------------------------ claims */
 
     function claim(uint256 id) external nonReentrant {
-        _claim(id);
+        _claim(id, true);
+    }
+
+    /// @notice Claim only the POL/BzB prize; card prizes for those places wait for claimCards (L-1: a wallet that
+    ///         cannot receive ERC-1155 still gets its token prize).
+    function claimTokensOnly(uint256 id) external nonReentrant {
+        _claim(id, false);
+    }
+
+    /// @notice Card prizes left behind by claimTokensOnly.
+    function claimCards(uint256 id) external nonReentrant {
+        if (_t[id].status != Status.Finalized) revert NotOpen();
+        address[] storage winners = _winners[id];
+        uint256 pending = cardsPending[id];
+        uint256 mine = 0;
+        for (uint256 p = 0; p < winners.length; p++) {
+            if (winners[p] == msg.sender && pending & (1 << p) != 0) mine |= 1 << p;
+        }
+        if (mine == 0) revert NothingToClaim();
+        cardsPending[id] = pending & ~mine;
+        emit CardsClaimed(id, msg.sender, mine);
+        _sendCards(id, mine);
     }
 
     /// @notice Credit a finalized tournament's fee to the fee recipient once its review window is over.
@@ -399,7 +425,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
         if (fee > 0) feesAccrued[token] += fee;
     }
 
-    function _claim(uint256 id) internal {
+    function _claim(uint256 id, bool withCards) internal {
         Tournament storage t = _t[id];
         if (t.status != Status.Finalized) revert NotOpen();
         _settle(id);
@@ -417,11 +443,16 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
             emit PrizeClaimed(id, msg.sender, p, amount);
         }
         if (mine == 0) revert NothingToClaim();
+        if (withCards) _sendCards(id, mine);
+        else cardsPending[id] |= mine;
+        _pay(t.token, msg.sender, total);
+    }
+
+    function _sendCards(uint256 id, uint256 places) internal {
         CardPrize[] storage cards = _cards[id];
         for (uint256 c = 0; c < cards.length; c++) {
-            if (mine & (1 << cards[c].place) != 0) _sendCard(cards[c].nft, msg.sender, cards[c].id, cards[c].amount);
+            if (places & (1 << cards[c].place) != 0) _sendCard(cards[c].nft, msg.sender, cards[c].id, cards[c].amount);
         }
-        _pay(t.token, msg.sender, total);
     }
 
     /// @notice Each entrant's joiner bonus cards, claimable once the tournament is finalized.

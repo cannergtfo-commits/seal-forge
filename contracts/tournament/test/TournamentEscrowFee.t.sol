@@ -138,14 +138,14 @@ contract TournamentEscrowFeeTest is Test {
     }
 
     function test_fee5bps_hostTakeIsNetOfFee() public {
-        uint256 id = _create(_cfg(address(bzb), 10 ether, 5 ether, 8, false, _one()));
+        uint256 id = _create(_cfg(address(bzb), 10 ether, 25 ether, 8, false, _one()));
         _join(id, address(bzb), 8, 10 ether);
         vm.warp(block.timestamp + 1 hours);
         _finalize(id, _w(players[3]));
         uint256 fee = (80 ether * 5) / 10_000;
         (TournamentEscrow.Tournament memory t,,,,) = escrow.getTournament(id);
         assertEq(t.hostTake, 80 ether - fee);
-        assertEq(t.pool, 5 ether); // guarantee untouched
+        assertEq(t.pool, 25 ether); // guarantee untouched
         assertEq(escrow.feesAccrued(address(bzb)), fee);
     }
 
@@ -214,7 +214,7 @@ contract TournamentEscrowFeeTest is Test {
         uint16 feeBps = uint16(bound(feeRaw, 0, 500));
         uint256 joined = bound(joinedRaw, 2, 8);
         buyIn = uint96(bound(buyIn, 1, 10 ether));
-        guaranteed = uint96(bound(guaranteed, toPool ? 0 : 1, 100 ether));
+        guaranteed = uint96(bound(guaranteed, toPool ? 0 : uint256(buyIn) * 2, 100 ether)); // host-take floor: buyIn * minPlayers (2)
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
         escrow = new TournamentEscrow(address(bzb), signer, safe, allowed, feeBps, safe, 0);

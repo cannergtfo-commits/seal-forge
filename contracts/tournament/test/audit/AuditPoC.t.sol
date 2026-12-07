@@ -16,6 +16,14 @@ contract PolOnlyWallet {
         e.claim(id);
     }
 
+    function claimTokensOnlyT(TournamentEscrow e, uint256 id) external {
+        e.claimTokensOnly(id);
+    }
+
+    function claimCardsT(TournamentEscrow e, uint256 id) external {
+        e.claimCards(id);
+    }
+
     receive() external payable {}
 }
 
@@ -292,21 +300,118 @@ contract AuditPoC is Test {
         assertEq(address(w).balance, 0);
     }
 
-    /// L-2 (open, disclosure): host-take mode accepts a 1-wei "guaranteed" prize; the host keeps the buy-ins.
-    function test_poc_L2_hostTakeWithDustPrize() public {
-        uint256 id = _create(1 ether, 1, false);
-        for (uint256 i = 0; i < 6; i++) {
+    /// L-2 (fixed): host-take mode must guarantee at least buyIn * minPlayers, so a dust prize is refused.
+    function test_fix_L2_hostTakeNeedsMinimumFieldGuarantee() public {
+        TournamentEscrow.Config memory c = TournamentEscrow.Config({
+            token: address(0),
+            buyIn: 1 ether,
+            guaranteed: 1,
+            maxPlayers: 8,
+            minPlayers: 2,
+            buyInsToPool: false,
+            startTime: uint64(block.timestamp + 1 hours),
+            playWindow: 1 days,
+            splitBps: _one()
+        });
+        TournamentEscrow.CardPrize[] memory none = new TournamentEscrow.CardPrize[](0);
+        TournamentEscrow.JoinerBonus[] memory noBonus = new TournamentEscrow.JoinerBonus[](0);
+        vm.prank(creator);
+        vm.expectRevert(TournamentEscrow.BadConfig.selector);
+        escrow.createTournament{value: 1}(c, none, noBonus);
+        c.guaranteed = 2 ether - 1;
+        vm.prank(creator);
+        vm.expectRevert(TournamentEscrow.BadConfig.selector);
+        escrow.createTournament{value: 2 ether - 1}(c, none, noBonus);
+        // Exactly buyIn * minPlayers is accepted: at the minimum field the host cannot profit.
+        uint256 id = _create(1 ether, 2 ether, false);
+        for (uint256 i = 0; i < 2; i++) {
             vm.prank(players[i]);
             escrow.join{value: 1 ether}(id);
         }
         vm.warp(block.timestamp + 1 hours);
         escrow.finalize(id, _w(players[0]), _sig(serverKey, id, _w(players[0])));
-        assertEq(escrow.shareOf(id, 0), 1);
+        assertEq(escrow.shareOf(id, 0), 2 ether);
+        // Pool-mode tournaments keep any guarantee (buy-ins already go to winners).
+        _create(1 ether, 0, true);
+    }
+
+    /// L-1 (fixed): a wallet that refuses ERC-1155 takes its token prize with claimTokensOnly; cards stay claimable.
+    function test_fix_L1_tokensOnlyThenCards() public {
+        TournamentEscrow.CardPrize[] memory prizes = new TournamentEscrow.CardPrize[](1);
+        prizes[0] = TournamentEscrow.CardPrize({nft: address(cards), id: 1, amount: 1, place: 0});
+        TournamentEscrow.Config memory c = TournamentEscrow.Config({
+            token: address(0),
+            buyIn: 1 ether,
+            guaranteed: 0,
+            maxPlayers: 4,
+            minPlayers: 2,
+            buyInsToPool: true,
+            startTime: uint64(block.timestamp + 1 hours),
+            playWindow: 1 days,
+            splitBps: _one()
+        });
+        vm.startPrank(creator);
+        cards.setApprovalForAll(address(escrow), true);
+        uint256 id = escrow.createTournament(c, prizes, new TournamentEscrow.JoinerBonus[](0));
+        vm.stopPrank();
+        PolOnlyWallet w = new PolOnlyWallet();
+        w.joinT{value: 1 ether}(escrow, id);
+        vm.prank(players[0]);
+        escrow.join{value: 1 ether}(id);
+        vm.warp(block.timestamp + 1 hours);
+        escrow.finalize(id, _w(address(w)), _sig(serverKey, id, _w(address(w))));
+        vm.expectRevert(TournamentEscrow.ResultPending.selector);
+        w.claimTokensOnlyT(escrow, id);
         vm.warp(block.timestamp + DELAY);
-        uint256 before = creator.balance;
-        vm.prank(creator);
-        escrow.claimHost(id);
-        assertEq(creator.balance - before, 6 ether - (6 ether * 5) / 10_000);
+        w.claimTokensOnlyT(escrow, id);
+        assertEq(address(w).balance, 2 ether - (2 ether * 5) / 10_000);
+        assertEq(escrow.cardsPending(id), 1);
+        vm.expectRevert(TournamentEscrow.NothingToClaim.selector);
+        w.claimTokensOnlyT(escrow, id); // no double pay
+        vm.expectRevert(TournamentEscrow.NothingToClaim.selector);
+        w.claimT(escrow, id);
+        vm.expectRevert(); // still refuses cards: only its own cards stay put
+        w.claimCardsT(escrow, id);
+        vm.prank(players[0]);
+        vm.expectRevert(TournamentEscrow.NothingToClaim.selector);
+        escrow.claimCards(id); // not the winner
+        assertEq(cards.balanceOf(address(escrow), 1), 1);
+    }
+
+    /// L-1: a normal wallet can split the claim and still receives its cards afterwards.
+    function test_fix_L1_cardsClaimableAfterTokensOnly() public {
+        TournamentEscrow.CardPrize[] memory prizes = new TournamentEscrow.CardPrize[](1);
+        prizes[0] = TournamentEscrow.CardPrize({nft: address(cards), id: 1, amount: 1, place: 0});
+        TournamentEscrow.Config memory c = TournamentEscrow.Config({
+            token: address(0),
+            buyIn: 1 ether,
+            guaranteed: 0,
+            maxPlayers: 4,
+            minPlayers: 2,
+            buyInsToPool: true,
+            startTime: uint64(block.timestamp + 1 hours),
+            playWindow: 1 days,
+            splitBps: _one()
+        });
+        vm.startPrank(creator);
+        cards.setApprovalForAll(address(escrow), true);
+        uint256 id = escrow.createTournament(c, prizes, new TournamentEscrow.JoinerBonus[](0));
+        vm.stopPrank();
+        for (uint256 i = 0; i < 2; i++) {
+            vm.prank(players[i]);
+            escrow.join{value: 1 ether}(id);
+        }
+        vm.warp(block.timestamp + 1 hours);
+        escrow.finalize(id, _w(players[1]), _sig(serverKey, id, _w(players[1])));
+        vm.warp(block.timestamp + DELAY);
+        vm.startPrank(players[1]);
+        escrow.claimTokensOnly(id);
+        escrow.claimCards(id);
+        vm.expectRevert(TournamentEscrow.NothingToClaim.selector);
+        escrow.claimCards(id);
+        vm.stopPrank();
+        assertEq(cards.balanceOf(players[1], 1), 1);
+        assertEq(escrow.cardsPending(id), 0);
     }
 
     /// Info: a result can still be posted in the first second of the play window (now reviewable).

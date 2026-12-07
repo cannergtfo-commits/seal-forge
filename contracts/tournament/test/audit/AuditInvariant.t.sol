@@ -88,7 +88,7 @@ contract AuditHandler is Test {
         buyIn = uint96(bound(buyIn, 0, 20 ether));
         guaranteed = uint96(bound(guaranteed, 0, 20 ether));
         if (buyIn == 0 && guaranteed == 0) guaranteed = 1 ether;
-        if (!toPool && buyIn > 0 && guaranteed == 0) guaranteed = 1;
+        if (!toPool && buyIn > 0 && guaranteed < uint256(buyIn) * 2) guaranteed = uint96(uint256(buyIn) * 2); // host-take floor (L-2)
         c = TournamentEscrow.Config(
             native ? address(0) : address(bzb),
             buyIn,
@@ -209,9 +209,32 @@ contract AuditHandler is Test {
                 uint256 tb = _tokBal(t.token, w[p]);
                 uint256 cb = cards.balanceOf(w[p], 1);
                 vm.prank(w[p]);
-                escrow.claim(id);
-                hits[keccak256("claim")]++;
+                if ((who >> 8) % 2 == 1) {
+                    escrow.claimTokensOnly(id); // L-1 split claim: cards wait for claimCards
+                    hits[keccak256("claimTokensOnly")]++;
+                } else {
+                    escrow.claim(id);
+                    hits[keccak256("claim")]++;
+                }
                 tokOut[id] += _tokBal(t.token, w[p]) - tb;
+                cardsOut[id] += cards.balanceOf(w[p], 1) - cb;
+                return;
+            }
+        }
+    }
+
+    function claimCards(uint256 which) external {
+        for (uint256 k = 0; k < ids.length; k++) {
+            uint256 id = ids[(which % 64 + k) % ids.length];
+            uint256 pending = escrow.cardsPending(id);
+            if (pending == 0) continue;
+            (,,,, address[] memory w) = escrow.getTournament(id);
+            for (uint256 p = 0; p < w.length; p++) {
+                if (pending & (1 << p) == 0) continue;
+                uint256 cb = cards.balanceOf(w[p], 1);
+                vm.prank(w[p]);
+                escrow.claimCards(id);
+                hits[keccak256("claimCards")]++;
                 cardsOut[id] += cards.balanceOf(w[p], 1) - cb;
                 return;
             }
@@ -381,9 +404,11 @@ contract AuditHandler is Test {
             uint256 owedTok;
             uint256 owedCards;
             if (t.status == TournamentEscrow.Status.Finalized) {
+                uint256 pendingCards = escrow.cardsPending(id);
                 for (uint256 p = 0; p < split.length; p++) {
-                    if (escrow.placeClaimed(id, p)) continue;
-                    owedTok += escrow.shareOf(id, p);
+                    bool claimed = escrow.placeClaimed(id, p);
+                    if (!claimed) owedTok += escrow.shareOf(id, p);
+                    if (claimed && pendingCards & (1 << p) == 0) continue;
                     for (uint256 i = 0; i < cp.length; i++) {
                         if (cp[i].place == p) owedCards += cp[i].amount;
                     }
@@ -480,7 +505,7 @@ contract AuditInvariant is Test {
     }
 
     function afterInvariant() external view {
-        string[11] memory n = [
+        string[13] memory n = [
             "create",
             "join",
             "signerCancel",
@@ -491,9 +516,11 @@ contract AuditInvariant is Test {
             "refund",
             "reclaim",
             "claimFees",
-            "veto"
+            "veto",
+            "claimTokensOnly",
+            "claimCards"
         ];
-        for (uint256 i = 0; i < 11; i++) {
+        for (uint256 i = 0; i < 13; i++) {
             console2.log(n[i], handler.hits(keccak256(bytes(n[i]))));
         }
         console2.log("ownerCalls", handler.ownerCalls());

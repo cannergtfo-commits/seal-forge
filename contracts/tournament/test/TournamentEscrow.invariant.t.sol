@@ -64,7 +64,7 @@ contract EscrowHandler is Test {
         buyIn = uint96(bound(buyIn, 0, 50 ether));
         guaranteed = uint96(bound(guaranteed, 0, 50 ether));
         if (buyIn == 0 && guaranteed == 0) guaranteed = 1 ether;
-        if (!toPool && buyIn > 0 && guaranteed == 0) guaranteed = 1;
+        if (!toPool && buyIn > 0 && guaranteed < uint256(buyIn) * 2) guaranteed = uint96(uint256(buyIn) * 2); // host-take floor (L-2)
         TournamentEscrow.Config memory c = TournamentEscrow.Config(
             native ? address(0) : address(bzb), buyIn, guaranteed, maxP, minP, toPool, uint64(block.timestamp + 1 hours), 2 hours, split
         );
