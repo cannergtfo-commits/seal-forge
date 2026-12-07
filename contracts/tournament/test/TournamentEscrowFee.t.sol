@@ -24,7 +24,7 @@ contract TournamentEscrowFeeTest is Test {
         cards = new VeilCards();
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
-        escrow = new TournamentEscrow(address(bzb), signer, safe, allowed, 5, safe);
+        escrow = new TournamentEscrow(address(bzb), signer, safe, allowed, 5, safe, 0);
         for (uint256 i = 0; i < 8; i++) {
             address p = address(uint160(0x1000 + i));
             players.push(p);
@@ -203,11 +203,11 @@ contract TournamentEscrowFeeTest is Test {
     function test_feeConfigBounds() public {
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
-        new TournamentEscrow(address(bzb), signer, safe, allowed, 500, safe); // 5% cap ok
+        new TournamentEscrow(address(bzb), signer, safe, allowed, 500, safe, 0); // 5% cap ok
         vm.expectRevert(TournamentEscrow.BadConfig.selector);
-        new TournamentEscrow(address(bzb), signer, safe, allowed, 501, safe);
+        new TournamentEscrow(address(bzb), signer, safe, allowed, 501, safe, 0);
         vm.expectRevert(TournamentEscrow.BadConfig.selector);
-        new TournamentEscrow(address(bzb), signer, safe, allowed, 5, address(0));
+        new TournamentEscrow(address(bzb), signer, safe, allowed, 5, address(0), 0);
     }
 
     function testFuzz_feeConservation(uint96 buyIn, uint96 guaranteed, uint8 joinedRaw, uint16 feeRaw, bool toPool) public {
@@ -217,7 +217,7 @@ contract TournamentEscrowFeeTest is Test {
         guaranteed = uint96(bound(guaranteed, toPool ? 0 : 1, 100 ether));
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
-        escrow = new TournamentEscrow(address(bzb), signer, safe, allowed, feeBps, safe);
+        escrow = new TournamentEscrow(address(bzb), signer, safe, allowed, feeBps, safe, 0);
         uint256 id = _create(_cfg(address(0), buyIn, guaranteed, 8, toPool, _top2()));
         _join(id, address(0), joined, buyIn);
         vm.warp(block.timestamp + 1 hours);

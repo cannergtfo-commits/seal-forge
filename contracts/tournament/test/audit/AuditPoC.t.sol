@@ -19,8 +19,9 @@ contract PolOnlyWallet {
     receive() external payable {}
 }
 
-/// Independent audit PoCs (defense-in-depth regression tests). On the audited commit 054970c each
-/// test_poc_* passes, i.e. it DEMONSTRATES the finding. The fix commit flips them.
+/// Independent audit regression tests. On the audited commit 054970c the M-1 / M-2 scenarios succeed
+/// (see commit f685ec5, where these were test_poc_*). With the fix (per-tournament signer binding +
+/// owner-veto review window) they must fail closed into 100% refunds.
 contract AuditPoC is Test {
     TournamentEscrow escrow;
     MockBzB bzb;
@@ -30,6 +31,7 @@ contract AuditPoC is Test {
     address safe = address(0x5AFE);
     address creator = address(0xC0);
     address[] players;
+    uint64 constant DELAY = 6 hours;
 
     function setUp() public {
         vm.warp(1_800_000_000);
@@ -39,7 +41,7 @@ contract AuditPoC is Test {
         cards.setMinter(address(this));
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
-        escrow = new TournamentEscrow(address(bzb), vm.addr(serverKey), safe, allowed, 5, safe);
+        escrow = new TournamentEscrow(address(bzb), vm.addr(serverKey), safe, allowed, 5, safe, DELAY);
         for (uint256 i = 0; i < 6; i++) {
             address p = address(uint160(0x1000 + i));
             players.push(p);
@@ -77,41 +79,118 @@ contract AuditPoC is Test {
         return abi.encodePacked(r, s, v);
     }
 
+    function _cancelSig(uint256 key, uint256 id) internal view returns (bytes memory) {
+        bytes32 structHash = keccak256(abi.encode(escrow.CANCEL_TYPEHASH(), id));
+        bytes32 domain = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256("SealForgeTournaments"),
+                keccak256("1"),
+                block.chainid,
+                address(escrow)
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
+        return abi.encodePacked(r, s, v);
+    }
+
     function _w(address a) internal pure returns (address[] memory w) {
         w = new address[](1);
         w[0] = a;
     }
 
-    /// M-1: whoever holds the results-signer key can buy a seat in ANY tournament still taking joins and
-    /// crown itself the moment joins close; there is no review window. Exposure = every joinable pool at once.
-    function test_poc_M1_signerKeyHolderTakesEveryJoinablePool() public {
+    /// M-1 fixed: a signer-key holder that buys a seat and crowns itself cannot claim inside the review
+    /// window; the owner's veto turns the tournament into 100% refunds and the owner gains nothing.
+    function test_fix_M1_leakedSignerResultIsVetoedIntoRefunds() public {
         address attacker = address(0xBAD);
         vm.deal(attacker, 10 ether);
-        uint256 a = _create(1 ether, 50 ether, true);
-        uint256 b = _create(1 ether, 30 ether, true);
+        uint256 id = _create(1 ether, 50 ether, true);
         for (uint256 i = 0; i < 4; i++) {
             vm.prank(players[i]);
-            escrow.join{value: 1 ether}(a);
-            vm.prank(players[i]);
-            escrow.join{value: 1 ether}(b);
+            escrow.join{value: 1 ether}(id);
         }
-        vm.startPrank(attacker);
-        escrow.join{value: 1 ether}(a);
-        escrow.join{value: 1 ether}(b);
-        vm.stopPrank();
-        vm.warp(block.timestamp + 1 hours); // joins close, finalize opens in the same second
-        uint256 before = attacker.balance;
-        vm.startPrank(attacker);
-        escrow.finalizeAndClaim(a, _w(attacker), _sig(serverKey, a, _w(attacker)));
-        escrow.finalizeAndClaim(b, _w(attacker), _sig(serverKey, b, _w(attacker)));
-        vm.stopPrank();
-        // 80 POL of creator guarantees + 8 honest buy-ins (less 5 bps) taken in two transactions.
-        assertGt(attacker.balance - before, 87 ether);
+        vm.prank(attacker);
+        escrow.join{value: 1 ether}(id);
+        vm.warp(block.timestamp + 1 hours);
+        bytes memory sig = _sig(serverKey, id, _w(attacker));
+        vm.prank(attacker);
+        vm.expectRevert(TournamentEscrow.ResultPending.selector);
+        escrow.finalizeAndClaim(id, _w(attacker), sig);
+        escrow.finalize(id, _w(attacker), sig);
+        vm.prank(attacker);
+        vm.expectRevert(TournamentEscrow.ResultPending.selector);
+        escrow.claim(id);
+
+        uint256 safeBefore = safe.balance;
+        vm.prank(safe);
+        escrow.vetoResult(id);
+        assertEq(safe.balance, safeBefore, "veto never pays the owner");
+        assertTrue(escrow.isRefundable(id));
+        assertEq(escrow.feeOf(id), 0, "no fee on a vetoed result");
+
+        uint256 a0 = attacker.balance;
+        vm.prank(attacker);
+        escrow.refund(id);
+        assertEq(attacker.balance - a0, 1 ether, "attacker only gets its own buy-in back");
+        for (uint256 i = 0; i < 4; i++) {
+            uint256 b = players[i].balance;
+            vm.prank(players[i]);
+            escrow.refund(id);
+            assertEq(players[i].balance - b, 1 ether);
+        }
+        uint256 c0 = creator.balance;
+        vm.prank(creator);
+        escrow.reclaim(id);
+        assertEq(creator.balance - c0, 50 ether);
+        assertEq(address(escrow).balance, 0);
+        assertEq(escrow.feesAccrued(address(0)), 0);
     }
 
-    /// M-2: "the owner can never touch player funds" does not hold. The owner Safe rotates the signer to a
-    /// key it controls and buys a seat, then pays itself. No timelock, no per-tournament signer snapshot.
-    function test_poc_M2_ownerRotatesSignerAndPaysItself() public {
+    function test_fix_vetoOnlyOwner_onlyInWindow_andHonestResultPaysAfterDelay() public {
+        uint256 id = _create(1 ether, 0, true);
+        for (uint256 i = 0; i < 2; i++) {
+            vm.prank(players[i]);
+            escrow.join{value: 1 ether}(id);
+        }
+        vm.warp(block.timestamp + 1 hours);
+        escrow.finalize(id, _w(players[0]), _sig(serverKey, id, _w(players[0])));
+        vm.prank(players[1]);
+        vm.expectRevert();
+        escrow.vetoResult(id);
+        vm.warp(block.timestamp + DELAY);
+        vm.prank(safe);
+        vm.expectRevert(TournamentEscrow.NotOpen.selector);
+        escrow.vetoResult(id);
+        uint256 b = players[0].balance;
+        vm.prank(players[0]);
+        escrow.claim(id);
+        uint256 fee = (2 ether * 5) / 10_000;
+        assertEq(players[0].balance - b, 2 ether - fee);
+        assertEq(escrow.feesAccrued(address(0)), fee);
+        vm.prank(safe);
+        escrow.claimFees(address(0));
+        assertEq(address(escrow).balance, 0);
+    }
+
+    function test_fix_settleFeeWithoutClaims() public {
+        uint256 id = _create(1 ether, 0, true);
+        for (uint256 i = 0; i < 2; i++) {
+            vm.prank(players[i]);
+            escrow.join{value: 1 ether}(id);
+        }
+        vm.warp(block.timestamp + 1 hours);
+        escrow.finalize(id, _w(players[0]), _sig(serverKey, id, _w(players[0])));
+        vm.expectRevert(TournamentEscrow.ResultPending.selector);
+        escrow.settleFee(id);
+        vm.warp(block.timestamp + DELAY);
+        escrow.settleFee(id);
+        escrow.settleFee(id); // idempotent
+        assertEq(escrow.feesAccrued(address(0)), (2 ether * 5) / 10_000);
+    }
+
+    /// M-2 fixed: a rotation cannot hand an existing tournament to the owner's key. The tournament stops
+    /// taking joins and opens refunds instead.
+    function test_fix_M2_rotationFreezesJoinsAndOpensRefunds() public {
         uint256 id = _create(1 ether, 20 ether, true);
         for (uint256 i = 0; i < 5; i++) {
             vm.prank(players[i]);
@@ -123,35 +202,66 @@ contract AuditPoC is Test {
         vm.prank(safe);
         escrow.setResultsSigner(ownerSeat);
         vm.prank(ownerSeat);
+        vm.expectRevert(TournamentEscrow.NotOpen.selector);
         escrow.join{value: 1 ether}(id);
-        vm.warp(block.timestamp + 1 hours);
-        bytes memory sig = _sig(ownerKey, id, _w(ownerSeat));
-        vm.prank(ownerSeat);
-        escrow.finalizeAndClaim(id, _w(ownerSeat), sig);
-        assertGt(ownerSeat.balance, 25 ether);
+        assertTrue(escrow.isRefundable(id));
+        for (uint256 i = 0; i < 5; i++) {
+            uint256 b = players[i].balance;
+            vm.prank(players[i]);
+            escrow.refund(id);
+            assertEq(players[i].balance - b, 1 ether);
+        }
+        vm.prank(creator);
+        escrow.reclaim(id);
+        assertEq(address(escrow).balance, 0);
     }
 
-    /// M-2 (variant): for a tournament already running, a rotation lets the owner's new key re-rank the
-    /// existing entrants (e.g. crown a colluding entrant) instead of the server's result.
-    function test_poc_M2_rotationTransfersAuthorityOverRunningTournament() public {
+    function test_fix_M2_newKeyCannotFinalizeRunningTournament() public {
         uint256 id = _create(1 ether, 0, true);
         for (uint256 i = 0; i < 4; i++) {
             vm.prank(players[i]);
             escrow.join{value: 1 ether}(id);
         }
-        vm.warp(block.timestamp + 2 hours); // running; the server's signed result names players[0]
-        bytes memory honest = _sig(serverKey, id, _w(players[0]));
+        vm.warp(block.timestamp + 2 hours);
         uint256 newKey = 0x0E4E5;
         vm.prank(safe);
         escrow.setResultsSigner(vm.addr(newKey));
+        bytes memory forged = _sig(newKey, id, _w(players[3]));
         vm.expectRevert(TournamentEscrow.BadSignature.selector);
-        escrow.finalize(id, _w(players[0]), honest);
-        escrow.finalize(id, _w(players[3]), _sig(newKey, id, _w(players[3])));
-        (,,,, address[] memory winners) = escrow.getTournament(id);
-        assertEq(winners[0], players[3]);
+        escrow.finalize(id, _w(players[3]), forged);
+        bytes memory retired = _sig(serverKey, id, _w(players[0]));
+        vm.expectRevert(TournamentEscrow.BadSignature.selector);
+        escrow.finalize(id, _w(players[0]), retired);
+        assertTrue(escrow.isRefundable(id));
+        // The current signer may still cancel it (refund-only power); the retired one may not.
+        bytes memory oldCancel = _cancelSig(serverKey, id);
+        vm.expectRevert(TournamentEscrow.BadSignature.selector);
+        escrow.cancelWithSignature(id, oldCancel);
+        escrow.cancelWithSignature(id, _cancelSig(newKey, id));
     }
 
-    /// L-1: a winner that can take POL but not ERC-1155 loses its POL prize too (claim is all-or-nothing).
+    function test_fix_newTournamentsBindTheNewSigner() public {
+        uint256 newKey = 0x0E4E6;
+        vm.prank(safe);
+        escrow.setResultsSigner(vm.addr(newKey));
+        uint256 id = _create(1 ether, 0, true);
+        assertEq(escrow.signerOf(id), vm.addr(newKey));
+        for (uint256 i = 0; i < 2; i++) {
+            vm.prank(players[i]);
+            escrow.join{value: 1 ether}(id);
+        }
+        vm.warp(block.timestamp + 1 hours);
+        escrow.finalize(id, _w(players[1]), _sig(newKey, id, _w(players[1])));
+    }
+
+    function test_fix_resultDelayCapped() public {
+        address[] memory allowed = new address[](1);
+        allowed[0] = address(cards);
+        vm.expectRevert(TournamentEscrow.BadConfig.selector);
+        new TournamentEscrow(address(bzb), vm.addr(serverKey), safe, allowed, 5, safe, 7 days + 1);
+    }
+
+    /// L-1 (open, recommendation): a winner that can take POL but not ERC-1155 loses its POL prize too.
     function test_poc_L1_cardRefusalBlocksTokenPrize() public {
         TournamentEscrow.CardPrize[] memory prizes = new TournamentEscrow.CardPrize[](1);
         prizes[0] = TournamentEscrow.CardPrize({nft: address(cards), id: 1, amount: 1, place: 0});
@@ -176,12 +286,13 @@ contract AuditPoC is Test {
         escrow.join{value: 1 ether}(id);
         vm.warp(block.timestamp + 1 hours);
         escrow.finalize(id, _w(address(w)), _sig(serverKey, id, _w(address(w))));
+        vm.warp(block.timestamp + DELAY);
         vm.expectRevert();
         w.claimT(escrow, id);
         assertEq(address(w).balance, 0);
     }
 
-    /// L-2: host-take mode accepts a 1-wei "guaranteed" prize, so the host keeps every buy-in.
+    /// L-2 (open, disclosure): host-take mode accepts a 1-wei "guaranteed" prize; the host keeps the buy-ins.
     function test_poc_L2_hostTakeWithDustPrize() public {
         uint256 id = _create(1 ether, 1, false);
         for (uint256 i = 0; i < 6; i++) {
@@ -190,14 +301,15 @@ contract AuditPoC is Test {
         }
         vm.warp(block.timestamp + 1 hours);
         escrow.finalize(id, _w(players[0]), _sig(serverKey, id, _w(players[0])));
-        assertEq(escrow.shareOf(id, 0), 1); // the champion's whole prize: 1 wei
+        assertEq(escrow.shareOf(id, 0), 1);
+        vm.warp(block.timestamp + DELAY);
         uint256 before = creator.balance;
         vm.prank(creator);
         escrow.claimHost(id);
         assertEq(creator.balance - before, 6 ether - (6 ether * 5) / 10_000);
     }
 
-    /// Info: the result signature is valid from the first second of the play window, before any match.
+    /// Info: a result can still be posted in the first second of the play window (now reviewable).
     function test_poc_I_finalizeAtStartBeforeAnyMatch() public {
         uint256 id = _create(1 ether, 0, true);
         for (uint256 i = 0; i < 2; i++) {
@@ -206,6 +318,6 @@ contract AuditPoC is Test {
         }
         vm.warp(block.timestamp + 1 hours);
         escrow.finalize(id, _w(players[1]), _sig(serverKey, id, _w(players[1])));
-        assertEq(uint8(escrow.isRefundable(id) ? 1 : 0), 0);
+        assertEq(escrow.claimableAt(id), block.timestamp + DELAY);
     }
 }

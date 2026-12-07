@@ -220,7 +220,7 @@ contract TournamentEscrowInvariantTest is Test {
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
         uint256 key = 0xBEEF;
-        escrow = new TournamentEscrow(address(bzb), vm.addr(key), safe, allowed, 5, safe);
+        escrow = new TournamentEscrow(address(bzb), vm.addr(key), safe, allowed, 5, safe, 0);
         handler = new EscrowHandler(escrow, bzb, key, safe);
         targetContract(address(handler));
     }

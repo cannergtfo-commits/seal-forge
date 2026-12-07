@@ -30,7 +30,7 @@ contract TournamentEscrowTest is Test {
         cards.setMinter(address(this));
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
-        escrow = new TournamentEscrow(address(bzb), signer, owner, allowed, 0, address(0));
+        escrow = new TournamentEscrow(address(bzb), signer, owner, allowed, 0, address(0), 0);
         for (uint256 i = 0; i < 8; i++) {
             address p = address(uint160(0x1000 + i));
             players.push(p);
@@ -462,7 +462,7 @@ contract TournamentEscrowTest is Test {
     function test_badSignature_otherChainOrContract() public {
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
-        TournamentEscrow twin = new TournamentEscrow(address(bzb), signer, owner, allowed, 0, address(0));
+        TournamentEscrow twin = new TournamentEscrow(address(bzb), signer, owner, allowed, 0, address(0), 0);
         uint256 id = _create(_cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000)), 0);
         vm.prank(creator);
         uint256 twinId = twin.createTournament(_cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000)), _noCards(), _noBonus());
@@ -640,7 +640,7 @@ contract TournamentEscrowTest is Test {
         address treasury = address(0x7EA);
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
-        TournamentEscrow fe = new TournamentEscrow(address(bzb), signer, owner, allowed, 250, treasury);
+        TournamentEscrow fe = new TournamentEscrow(address(bzb), signer, owner, allowed, 250, treasury, 0);
         TournamentEscrow.Config memory c = _cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000));
         vm.prank(creator);
         uint256 id = fe.createTournament(c, _noCards(), _noBonus());
@@ -662,14 +662,14 @@ contract TournamentEscrowTest is Test {
         assertEq(treasury.balance, 0.1 ether);
         assertEq(address(fe).balance, 0);
         vm.expectRevert(TournamentEscrow.BadConfig.selector);
-        new TournamentEscrow(address(bzb), signer, owner, allowed, 501, treasury);
+        new TournamentEscrow(address(bzb), signer, owner, allowed, 501, treasury, 0);
     }
 
     function test_feeOnTransferTokenRejected() public {
         FeeToken fot = new FeeToken();
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
-        TournamentEscrow fe = new TournamentEscrow(address(fot), signer, owner, allowed, 0, address(0));
+        TournamentEscrow fe = new TournamentEscrow(address(fot), signer, owner, allowed, 0, address(0), 0);
         fot.mint(creator, 100 ether);
         TournamentEscrow.Config memory c = _cfg(address(fot), 1 ether, 10 ether, 4, 2, true, _split(10_000));
         vm.startPrank(creator);

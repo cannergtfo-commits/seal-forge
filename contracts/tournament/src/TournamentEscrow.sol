@@ -15,10 +15,15 @@ import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step
 /// @dev Trust model:
 ///      - Non-upgradeable. Nobody (owner included) can withdraw player or creator funds.
 ///      - The owner can only rotate the results signer (old signers are retired forever),
-///        pause NEW tournament creation, and nothing else.
+///        pause NEW tournament creation, and veto a result during its review window, and
+///        nothing else. Every owner power can only ever lead to a 100% refund, never a payout.
+///      - Each tournament is bound to the signer that was live when it was created. Rotating
+///        the signer never hands an existing tournament to the new key: tournaments whose
+///        signer is retired stop taking joins and open refunds instead.
 ///      - The results signer (the game server) decides placements, but only among wallets
-///        that actually joined, each at most once. A leaked signer can therefore only
-///        reorder prizes between entrants or cancel (which refunds everyone).
+///        that actually joined, each at most once. Because a signer-key holder can also buy a
+///        seat, a finalized result is claimable only after `resultDelay`; during that window the
+///        owner can veto it, which cancels the tournament and refunds everyone in full.
 ///      - If results are not finalized inside the play window, or the tournament is
 ///        underfilled at start, everyone can refund and the creator can reclaim.
 contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
@@ -89,6 +94,9 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     IERC20 public immutable bzb;
     uint16 public immutable feeBps;
     address public immutable feeRecipient;
+    /// @notice Seconds between finalize and the first claim; the owner may veto (refund) inside it.
+    uint64 public immutable resultDelay;
+    uint64 public constant MAX_RESULT_DELAY = 7 days;
 
     address public resultsSigner;
     bool public creationPaused;
@@ -109,6 +117,14 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     mapping(uint256 => mapping(address => bool)) public bonusClaimed;
     mapping(uint256 => mapping(uint256 => bool)) public placeClaimed;
 
+    /// @notice The results signer bound to each tournament at creation.
+    mapping(uint256 => address) public signerOf;
+    /// @notice When claims open for a finalized tournament (finalize time + resultDelay).
+    mapping(uint256 => uint64) public claimableAt;
+    /// @notice Platform fee booked at finalize; credited to feesAccrued only once claims open.
+    mapping(uint256 => uint256) public feeOf;
+    mapping(uint256 => bool) public feeSettled;
+
     bool private _acceptingCards;
 
     /// @dev The full config (split, cards, timing) is readable with getTournament(id).
@@ -124,6 +140,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     event FeesClaimed(address indexed token, uint256 amount);
     event ResultsSignerChanged(address indexed previous, address indexed next);
     event CreationPaused(bool paused);
+    event ResultVetoed(uint256 indexed id);
 
     error BadConfig();
     error BadToken();
@@ -142,14 +159,17 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     error TransferFailed();
     error Paused();
     error CardsRejected();
+    error ResultPending();
 
-    constructor(address bzb_, address resultsSigner_, address owner_, address[] memory cards_, uint16 feeBps_, address feeRecipient_)
+    constructor(address bzb_, address resultsSigner_, address owner_, address[] memory cards_, uint16 feeBps_, address feeRecipient_, uint64 resultDelay_)
         EIP712("SealForgeTournaments", "1")
         Ownable(owner_)
     {
         if (bzb_ == address(0) || resultsSigner_ == address(0)) revert BadConfig();
         if (feeBps_ > MAX_FEE_BPS || (feeBps_ > 0 && feeRecipient_ == address(0))) revert BadConfig();
         if (cards_.length == 0 || cards_.length > MAX_CARD_CONTRACTS) revert BadConfig();
+        if (resultDelay_ > MAX_RESULT_DELAY) revert BadConfig();
+        resultDelay = resultDelay_;
         bzb = IERC20(bzb_);
         resultsSigner = resultsSigner_;
         feeBps = feeBps_;
@@ -176,6 +196,20 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     function setCreationPaused(bool paused) external onlyOwner {
         creationPaused = paused;
         emit CreationPaused(paused);
+    }
+
+    /// @notice Veto a finalized result while it is still under review. The tournament becomes
+    ///         Cancelled: every entrant refunds 100% and the creator reclaims the pool and cards.
+    ///         No fee is taken. This can never send funds to the owner.
+    function vetoResult(uint256 id) external onlyOwner nonReentrant {
+        Tournament storage t = _t[id];
+        if (t.status != Status.Finalized || block.timestamp >= claimableAt[id]) revert NotOpen();
+        t.status = Status.Cancelled;
+        t.pool = 0;
+        t.hostTake = 0;
+        feeOf[id] = 0;
+        emit ResultVetoed(id);
+        emit Cancelled(id, false);
     }
 
     /// @dev Renouncing would freeze signer rotation; keep ownership explicit.
@@ -206,6 +240,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
         t.status = Status.Open;
         t.startTime = cfg.startTime;
         t.playWindow = cfg.playWindow;
+        signerOf[id] = resultsSigner;
         for (uint256 i = 0; i < cfg.splitBps.length; i++) _split[id].push(cfg.splitBps[i]);
         for (uint256 i = 0; i < cards.length; i++) _cards[id].push(cards[i]);
         for (uint256 i = 0; i < bonuses.length; i++) _bonus[id].push(bonuses[i]);
@@ -264,12 +299,15 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
         emit Cancelled(id, false);
     }
 
-    /// @notice The results signer may cancel an unfinalized tournament at any time (refunds everyone).
+    /// @notice The current results signer, or the tournament's own (unretired) signer, may cancel an
+    ///         unfinalized tournament at any time (refunds everyone).
     function cancelWithSignature(uint256 id, bytes calldata signature) external nonReentrant {
         Tournament storage t = _t[id];
         if (t.status != Status.Open) revert NotOpen();
         bytes32 digest = _hashTypedDataV4(keccak256(abi.encode(CANCEL_TYPEHASH, id)));
-        _checkSigner(digest, signature);
+        address bound = signerOf[id];
+        address recovered = _recover(digest, signature);
+        if (recovered != resultsSigner && (recovered != bound || retiredSigner[bound])) revert BadSignature();
         t.status = Status.Cancelled;
         emit Cancelled(id, true);
     }
@@ -282,6 +320,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
         if (block.timestamp >= t.startTime) revert JoinClosed();
         if (t.joined >= t.maxPlayers) revert Full();
         if (isEntrant[id][msg.sender]) revert AlreadyJoined();
+        if (retiredSigner[signerOf[id]]) revert NotOpen(); // signer rotated away: refunds only
         isEntrant[id][msg.sender] = true;
         t.joined += 1;
         emit Joined(id, msg.sender, t.buyIn);
@@ -295,6 +334,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     }
 
     /// @notice Submit the signed result (if nobody has yet) and claim the caller's prize in one transaction.
+    ///         Only completes when resultDelay is 0 or the result is already past its review window.
     function finalizeAndClaim(uint256 id, address[] calldata winners, bytes calldata signature) external nonReentrant {
         if (_t[id].status == Status.Open) _finalize(id, winners, signature);
         _claim(id);
@@ -314,7 +354,8 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
             }
         }
         bytes32 digest = _hashTypedDataV4(keccak256(abi.encode(RESULT_TYPEHASH, id, keccak256(abi.encodePacked(winners)))));
-        _checkSigner(digest, signature);
+        address bound = signerOf[id];
+        if (retiredSigner[bound] || _recover(digest, signature) != bound) revert BadSignature();
 
         uint256 buyIns = uint256(t.buyIn) * t.joined;
         uint256 fee = (buyIns * feeBps) / 10_000;
@@ -325,7 +366,12 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
         // forge-lint: disable-next-line(unsafe-typecast)
         t.hostTake = uint128(t.buyInsToPool ? 0 : net);
         t.status = Status.Finalized;
-        if (fee > 0) feesAccrued[t.token] += fee;
+        claimableAt[id] = uint64(block.timestamp) + resultDelay;
+        feeOf[id] = fee;
+        if (resultDelay == 0) {
+            feeSettled[id] = true; // no review window: book the fee now
+            if (fee > 0) feesAccrued[t.token] += fee;
+        }
         for (uint256 i = 0; i < places; i++) _winners[id].push(winners[i]);
         emit Finalized(id, winners, pool, t.hostTake, fee);
     }
@@ -336,9 +382,24 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
         _claim(id);
     }
 
+    /// @notice Credit a finalized tournament's fee to the fee recipient once its review window is over.
+    function settleFee(uint256 id) external nonReentrant {
+        if (_t[id].status != Status.Finalized) revert NotOpen();
+        _settle(id);
+    }
+
+    function _settle(uint256 id) internal {
+        if (block.timestamp < claimableAt[id]) revert ResultPending();
+        if (feeSettled[id]) return;
+        feeSettled[id] = true;
+        uint256 fee = feeOf[id];
+        if (fee > 0) feesAccrued[_t[id].token] += fee;
+    }
+
     function _claim(uint256 id) internal {
         Tournament storage t = _t[id];
         if (t.status != Status.Finalized) revert NotOpen();
+        _settle(id);
         address[] storage winners = _winners[id];
         uint256 places = winners.length;
         uint256 total = 0;
@@ -364,6 +425,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     function claimJoinerBonus(uint256 id) external nonReentrant {
         Tournament storage t = _t[id];
         if (t.status != Status.Finalized) revert NotOpen();
+        _settle(id);
         if (!isEntrant[id][msg.sender]) revert NotEntrant();
         JoinerBonus[] storage bonuses = _bonus[id];
         if (bonuses.length == 0 || bonusClaimed[id][msg.sender]) revert NothingToClaim();
@@ -376,6 +438,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     function claimHost(uint256 id) external nonReentrant {
         Tournament storage t = _t[id];
         if (t.status != Status.Finalized) revert NotOpen();
+        _settle(id);
         if (msg.sender != t.creator) revert NotCreator();
         if (t.hostClaimed) revert AlreadyDone();
         t.hostClaimed = true;
@@ -391,11 +454,13 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
 
     /* ------------------------------------------------------------------ refunds */
 
-    /// @notice True when the tournament was cancelled, underfilled at start, or not finalized in time.
+    /// @notice True when the tournament was cancelled (or its result vetoed), underfilled at start,
+    ///         not finalized in time, or its bound signer was retired before it was finalized.
     function isRefundable(uint256 id) public view returns (bool) {
         Tournament storage t = _t[id];
         if (t.status == Status.Cancelled) return true;
         if (t.status != Status.Open) return false;
+        if (retiredSigner[signerOf[id]]) return true;
         if (block.timestamp >= t.startTime && t.joined < t.minPlayers) return true;
         return block.timestamp >= uint256(t.startTime) + t.playWindow;
     }
@@ -475,9 +540,11 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
 
     /* ------------------------------------------------------------------ internals */
 
-    function _checkSigner(bytes32 digest, bytes calldata signature) internal view {
-        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, signature);
-        if (err != ECDSA.RecoverError.NoError || recovered == address(0) || recovered != resultsSigner) revert BadSignature();
+    /// @dev OZ tryRecover: 65-byte, low-s only; reverts instead of returning address(0).
+    function _recover(bytes32 digest, bytes calldata signature) internal pure returns (address recovered) {
+        ECDSA.RecoverError err;
+        (recovered, err,) = ECDSA.tryRecover(digest, signature);
+        if (err != ECDSA.RecoverError.NoError || recovered == address(0)) revert BadSignature();
     }
 
     function _pullFunds(address token, address from, uint256 amount) internal {

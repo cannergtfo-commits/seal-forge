@@ -191,7 +191,8 @@ contract AuditHandler is Test {
             (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, escrow.resultDigest(id, w));
             uint256 feeBefore = escrow.feesAccrued(t.token);
             escrow.finalize(id, w, abi.encodePacked(r, s, v));
-            feeOf[id] = escrow.feesAccrued(t.token) - feeBefore;
+            assertEq(escrow.feesAccrued(t.token), feeBefore, "fee is only booked after the review window");
+            feeOf[id] = escrow.feeOf(id);
             hits[keccak256("finalize")]++;
             return;
         }
@@ -298,7 +299,8 @@ contract AuditHandler is Test {
 
     /* ------------------------------------------------ owner actions: must never reduce liabilities */
 
-    function ownerRotate() external {
+    function ownerRotate(uint256 seed) external {
+        if (seed % 16 != 0) return; // rare, so brackets still play out between rotations
         (uint256 p, uint256 c, uint256 b) = this.liabilities();
         uint256 k = nextKey++;
         vm.prank(currentOwner);
@@ -325,6 +327,28 @@ contract AuditHandler is Test {
         _afterOwner(p, c, b);
     }
 
+    function ownerVeto(uint256 which) external {
+        if (which % 3 != 0) return;
+        for (uint256 k = 0; k < ids.length; k++) {
+            uint256 id = ids[(which % 64 + k) % ids.length];
+            (TournamentEscrow.Tournament memory t,,,,) = escrow.getTournament(id);
+            if (t.status != TournamentEscrow.Status.Finalized || block.timestamp >= escrow.claimableAt(id)) continue;
+            (uint256 p, uint256 c, uint256 b) = this.liabilities();
+            uint256 ob = currentOwner.balance + bzb.balanceOf(currentOwner) + cards.balanceOf(currentOwner, 1);
+            vm.prank(currentOwner);
+            escrow.vetoResult(id);
+            feeOf[id] = 0;
+            hits[keccak256("veto")]++;
+            assertEq(
+                currentOwner.balance + bzb.balanceOf(currentOwner) + cards.balanceOf(currentOwner, 1),
+                ob,
+                "veto pays the owner nothing"
+            );
+            _afterOwner(p, c, b);
+            return;
+        }
+    }
+
     function _afterOwner(uint256 p, uint256 c, uint256 b) internal {
         ownerCalls++;
         (uint256 p2, uint256 c2, uint256 b2) = this.liabilities();
@@ -333,13 +357,13 @@ contract AuditHandler is Test {
 
     /* ------------------------------------------------ views */
 
-    /// @dev Overridden-by-fix hooks: on the audited code every signer is live and claims open at finalize.
+    /// @dev Fixed contract: each tournament is bound to its creation-time signer; claims open after resultDelay.
     function _signerLive(uint256 id) internal view returns (bool) {
-        return escrow.resultsSigner() == vm.addr(signerKey) && id != 0;
+        return escrow.signerOf(id) == vm.addr(signerKey) && !escrow.retiredSigner(escrow.signerOf(id));
     }
 
-    function _claimOpen(uint256) internal pure returns (bool) {
-        return true;
+    function _claimOpen(uint256 id) internal view returns (bool) {
+        return block.timestamp >= escrow.claimableAt(id);
     }
 
     /// Liabilities per asset: POL, BzB, card id 1. Entitlements still owed to anyone (incl. fees).
@@ -364,6 +388,7 @@ contract AuditHandler is Test {
                         if (cp[i].place == p) owedCards += cp[i].amount;
                     }
                 }
+                if (!escrow.feeSettled(id)) owedTok += escrow.feeOf(id);
                 if (!t.hostClaimed) {
                     owedTok += t.hostTake;
                     for (uint256 i = 0; i < jb.length; i++) {
@@ -423,7 +448,7 @@ contract AuditInvariant is Test {
         address[] memory allowed = new address[](1);
         allowed[0] = address(cards);
         uint256 key = 0xBEEF;
-        escrow = new TournamentEscrow(address(bzb), vm.addr(key), safe, allowed, 5, safe);
+        escrow = new TournamentEscrow(address(bzb), vm.addr(key), safe, allowed, 5, safe, 1 hours);
         for (uint256 i = 0; i < 6; i++) {
             cards.mint(address(uint160(0xA000 + i)), 1, 1e6);
         }
@@ -466,9 +491,9 @@ contract AuditInvariant is Test {
             "refund",
             "reclaim",
             "claimFees",
-            "ownerCalls"
+            "veto"
         ];
-        for (uint256 i = 0; i < 10; i++) {
+        for (uint256 i = 0; i < 11; i++) {
             console2.log(n[i], handler.hits(keccak256(bytes(n[i]))));
         }
         console2.log("ownerCalls", handler.ownerCalls());
