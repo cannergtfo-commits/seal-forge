@@ -196,6 +196,12 @@ export async function myChainState(escrow: string, chainTid: string, me: string)
     winners: [...winners],
     claimableAt: Number(claimableAt as bigint),
     cardsPending: Number(cardsPending as bigint),
-    clockSkew: Number(block.timestamp) - Math.floor(Date.now() / 1000),
+    clockSkew: (lastClockSkew = Number(block.timestamp) - Math.floor(Date.now() / 1000)),
   };
+}
+
+/** Seconds the chain clock runs ahead of this device, from the latest chain read (0 until one happens). */
+let lastClockSkew = 0;
+export function chainClockSkew(): number {
+  return lastClockSkew;
 }

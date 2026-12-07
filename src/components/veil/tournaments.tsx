@@ -12,6 +12,7 @@ import {
   approveBzbExact,
   approveCards,
   createOnChain,
+  chainClockSkew,
   escrowCall,
   finalizeOnly,
   joinOnChain,
@@ -96,7 +97,7 @@ const REFUND_WHY: Record<string, string> = {
 function statusLabel(t: TourneySummary): { text: string; cls: string } {
   if (t.status === "open") return { text: "Sign-ups open", cls: "" };
   if (t.status === "running") return { text: "Live", cls: "tn-badge-live" };
-  if (t.status === "done") return t.claimableAt && Date.parse(t.claimableAt) > Date.now() ? { text: "Result under review", cls: "" } : { text: "Finished", cls: "" };
+  if (t.status === "done") return t.claimableAt && Date.parse(t.claimableAt) > Date.now() + chainClockSkew() * 1000 ? { text: "Result under review", cls: "" } : { text: "Finished", cls: "" };
   if (t.status === "refund") {
     if (t.note === "underfilled") return { text: "Did not fill · refunds", cls: "" };
     if (t.note === "vetoed") return { text: "Result vetoed · refunds", cls: "" };
