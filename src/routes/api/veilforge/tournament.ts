@@ -36,13 +36,15 @@ async function viewer(token: unknown): Promise<{ wallet: string; name: string } 
   return profile ? { wallet: profile.address.toLowerCase(), name: profile.name } : null;
 }
 
-/** Paid tournaments are offered only when the escrow is configured AND its on-chain signer is ours (cached 60 s). */
-async function paidLive(): Promise<{ escrow: string; chainId: number; feeBps: number; resultDelay: number } | null> {
+/** Paid tournaments are offered only when the escrow is configured AND its on-chain signer is ours
+ *  (cached 60 s for reads; a create re-reads it so nothing new binds to a signer we no longer hold). */
+async function paidLive(force = false): Promise<{ escrow: string; chainId: number; feeBps: number; resultDelay: number } | null> {
   const cfg = escrowConfig();
   if (!cfg) return null;
-  const snap = await paidConfigSnapshot().catch(() => null);
+  const snap = await paidConfigSnapshot(force).catch(() => null);
   if (!snap) return null;
   setPlatformFeeBps(snap.feeBps);
+  if (!snap.signerOk) return null;
   return { escrow: cfg.escrow, chainId: cfg.chainId, feeBps: snap.feeBps, resultDelay: snap.resultDelay };
 }
 
@@ -134,7 +136,7 @@ async function handlePost(
     const draft =
       body.draft && typeof body.draft === "object" ? (body.draft as Record<string, unknown>) : null;
     if (!draft) return Response.json({ error: "Missing tournament details." }, { status: 400 });
-    const made = await createTournament(sql, me.wallet, draft, { paid: await paidLive() });
+    const made = await createTournament(sql, me.wallet, draft, { paid: await paidLive(true) });
     if (!made.ok) return Response.json({ error: made.error }, { status: 400 });
     // The host is seated in a free bracket right away; paid hosts join like everyone else.
     const fresh = await rawStatus(sql, made.id);

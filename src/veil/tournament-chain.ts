@@ -251,14 +251,15 @@ export async function escrowFeeBps(client = escrowClient(), cfg = escrowConfig()
 
 /** True when the on-chain resultsSigner is our key (checked before advertising paid tournaments). */
 let signerOk: { at: number; ok: boolean } | null = null;
-export async function signerMatches(client = escrowClient(), cfg = escrowConfig()): Promise<boolean> {
+export async function signerMatches(client = escrowClient(), cfg = escrowConfig(), force = false): Promise<boolean> {
   if (!cfg) return false;
-  if (signerOk && Date.now() - signerOk.at < 10 * 60_000) return signerOk.ok;
+  // 60 s so a Safe rotation pauses paid sign-ups within a minute; creates force a fresh read.
+  if (!force && signerOk && Date.now() - signerOk.at < 60_000) return signerOk.ok;
   try {
     const onChain = (await client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "resultsSigner" })) as Address;
     signerOk = { at: Date.now(), ok: onChain.toLowerCase() === cfg.signer.address.toLowerCase() };
   } catch {
-    signerOk = { at: Date.now() - 9 * 60_000, ok: false };
+    signerOk = { at: Date.now() - 50_000, ok: false };
   }
   return signerOk.ok;
 }
@@ -327,13 +328,15 @@ export async function escrowResultDelay(client = escrowClient(), cfg = escrowCon
 }
 const CONFIG_TTL_MS = 60_000;
 
+/** Fee, review window and whether our key is the escrow's signer. Fee figures apply even while paid
+ *  sign-ups are paused, so existing tournaments keep showing the real (net-of-fee) pool. */
 export async function paidConfigSnapshot(force = false): Promise<{ feeBps: number; resultDelay: number; signerOk: boolean } | null> {
   const cfg = escrowConfig();
   if (!cfg) return null;
   if (!force && configCache && Date.now() - configCache.at < CONFIG_TTL_MS) {
-    return configCache.signerOk ? { feeBps: configCache.fee ?? 0, resultDelay: configCache.delay, signerOk: true } : null;
+    return { feeBps: configCache.fee ?? 0, resultDelay: configCache.delay, signerOk: configCache.signerOk };
   }
-  const [fee, ok, delay] = await Promise.all([escrowFeeBps(), signerMatches(), escrowResultDelay()]);
+  const [fee, ok, delay] = await Promise.all([escrowFeeBps(), signerMatches(undefined, undefined, force), escrowResultDelay()]);
   configCache = { at: Date.now(), fee, signerOk: ok, delay: delay ?? 0 };
-  return ok ? { feeBps: fee ?? 0, resultDelay: delay ?? 0, signerOk: true } : null;
+  return { feeBps: fee ?? 0, resultDelay: delay ?? 0, signerOk: ok };
 }
