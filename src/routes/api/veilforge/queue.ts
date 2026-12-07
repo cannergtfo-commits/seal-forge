@@ -26,7 +26,8 @@ import {
   type Act,
 } from "@/veil/rooms";
 import { getSql } from "@/lib/db";
-import { clientIp, RateLimiter, tooMany } from "@/veil/rate-limit";
+import { requestIp } from "@/veil/client-ip";
+import { RateLimiter, tooMany } from "@/veil/rate-limit";
 import { serverSeatTokens } from "@/veil/seat-token";
 import { ownsStage } from "@/veil/stages";
 import { tourneyTable } from "@/veil/rooms";
@@ -174,7 +175,7 @@ export const Route = createFileRoute("/api/veilforge/queue")({
         };
         if (body.op === "seat") {
           // Seat ids are minted here and bound to the caller's session wallet (L-4).
-          const key = `seat:${clientIp(request)}`;
+          const key = `seat:${await requestIp(request)}`;
           if (!seatLimiter.take(key, SEAT_LIMIT)) return tooMany(seatLimiter.retryAfter(key, SEAT_LIMIT));
           const tokens = await serverSeatTokens(getSql);
           return Response.json({ id: tokens.issue(await seatWallet(body.token)) });

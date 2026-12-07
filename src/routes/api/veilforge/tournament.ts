@@ -3,7 +3,8 @@ import { isHex } from "viem";
 import { getSql } from "@/lib/db";
 import { profileByToken } from "@/veil/accounts";
 import { ASHEN_NFT, BLAZAR_NFT, BZB, CARDS_NFT, KAGE_NFT } from "@/veil/deployed";
-import { clientIp, RateLimiter, tooMany } from "@/veil/rate-limit";
+import { requestIp } from "@/veil/client-ip";
+import { RateLimiter, tooMany } from "@/veil/rate-limit";
 import {
   escrowClient,
   escrowConfig,
@@ -66,7 +67,7 @@ export const Route = createFileRoute("/api/veilforge/tournament")({
     handlers: {
       GET: async ({ request }) => {
         startScheduler();
-        const ipKey = `get:${clientIp(request)}`;
+        const ipKey = `get:${await requestIp(request)}`;
         if (!limiter.take(ipKey, GET_LIMIT)) return tooMany(limiter.retryAfter(ipKey, GET_LIMIT));
         const url = new URL(request.url);
         if (url.searchParams.get("config") === "1") {
@@ -97,7 +98,7 @@ export const Route = createFileRoute("/api/veilforge/tournament")({
       },
       POST: async ({ request }) => {
         startScheduler();
-        const ipKey = `post:${clientIp(request)}`;
+        const ipKey = `post:${await requestIp(request)}`;
         if (!limiter.take(ipKey, POST_IP_LIMIT))
           return tooMany(limiter.retryAfter(ipKey, POST_IP_LIMIT));
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown> & {

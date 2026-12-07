@@ -6,7 +6,10 @@ After=network.target
 WorkingDirectory=/opt/seal-forge
 Environment=SEAL_FORGE_TABLE=1
 Environment=NODE_ENV=production
-Environment=HOST=0.0.0.0
+# Listen on loopback only: Caddy is the single public entry (a direct hit on :8080 would bypass the proxy).
+Environment=HOST=127.0.0.1
+# Rate limits key on the socket peer; trust the X-Real-IP header only from the local Caddy (see docs/tournament-runbook.md).
+Environment=TRUSTED_PROXY_HEADER=x-real-ip
 Environment=PORT=8080
 Environment=NITRO_PORT=8080
 Environment=NODE_OPTIONS=--max-old-space-size=640

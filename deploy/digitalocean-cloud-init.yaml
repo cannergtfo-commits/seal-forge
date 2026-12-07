@@ -11,7 +11,9 @@ write_files:
   - path: /etc/caddy/Caddyfile
     content: |
       play.blazarforce.net {
-        reverse_proxy 127.0.0.1:8080
+        reverse_proxy 127.0.0.1:8080 {
+          header_up X-Real-IP {remote_host}
+        }
       }
   - path: /etc/systemd/system/seal-forge.service
     content: |
