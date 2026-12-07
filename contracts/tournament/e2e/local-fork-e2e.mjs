@@ -334,12 +334,16 @@ async function claim() {
   check((await pub.readContract({ address: ESCROW, abi: TOURNEY_ABI, functionName: "placeClaimed", args: [tid, 0] }).catch(() => true)) !== false, "1st place claimed");
   log("  L-1: 2nd place claims tokens only, then nothing is pending (no cards for 2nd)");
   await send(second, { address: ESCROW, abi: TOURNEY_ABI, functionName: "claimTokensOnly", args: [tid] });
-  await reverts(second, { address: ESCROW, abi: TOURNEY_ABI, functionName: "claim", args: [tid] }, "AlreadyDone");
+  await reverts(second, { address: ESCROW, abi: TOURNEY_ABI, functionName: "claim", args: [tid] }, "NothingToClaim");
   for (const a of [W[1], W[2], W[3]]) {
     const done = await pub.readContract({ address: ESCROW, abi: TOURNEY_ABI, functionName: "bonusClaimed", args: [tid, a.address] });
     if (!done) await send(a, { address: ESCROW, abi: TOURNEY_ABI, functionName: "claimJoinerBonus", args: [tid] });
   }
   check((await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [W[3].address, 1n] })) >= 1n, "joiner bonus card delivered");
+  const bonusBefore = await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [W[0].address, 1n] });
+  await send(W[0], { address: ESCROW, abi: TOURNEY_ABI, functionName: "claimHost", args: [tid] });
+  check((await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [W[0].address, 1n] })) - bonusBefore === 1n, "host got the joiner-bonus card for the one empty seat");
+  await reverts(W[0], { address: ESCROW, abi: TOURNEY_ABI, functionName: "claimHost", args: [tid] }, "AlreadyDone");
   await send(W[0], { address: ESCROW, abi: TOURNEY_ABI, functionName: "settleFee", args: [tid] }).catch(() => log("  fee already settled by a claim"));
   check((await pub.readContract({ address: ESCROW, abi: TOURNEY_ABI, functionName: "feeSettled", args: [tid] })) === true, "platform fee settled (3 POL x 5 bps)");
   await reverts(W[0], { address: ESCROW, abi: TOURNEY_ABI, functionName: "reclaim", args: [tid] }, "NotRefundable");
