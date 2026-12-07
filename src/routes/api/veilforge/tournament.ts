@@ -37,13 +37,13 @@ async function viewer(token: unknown): Promise<{ wallet: string; name: string } 
 }
 
 /** Paid tournaments are offered only when the escrow is configured AND its on-chain signer is ours (cached 60 s). */
-async function paidLive(): Promise<{ escrow: string; chainId: number; feeBps: number } | null> {
+async function paidLive(): Promise<{ escrow: string; chainId: number; feeBps: number; resultDelay: number } | null> {
   const cfg = escrowConfig();
   if (!cfg) return null;
   const snap = await paidConfigSnapshot().catch(() => null);
   if (!snap) return null;
   setPlatformFeeBps(snap.feeBps);
-  return { escrow: cfg.escrow, chainId: cfg.chainId, feeBps: snap.feeBps };
+  return { escrow: cfg.escrow, chainId: cfg.chainId, feeBps: snap.feeBps, resultDelay: snap.resultDelay };
 }
 
 // L-5: per-IP limits on reads, per-wallet and per-IP limits on writes (per process).
@@ -72,6 +72,7 @@ export const Route = createFileRoute("/api/veilforge/tournament")({
           return Response.json({
             paid: Boolean(live),
             feeBps: live?.feeBps ?? 0,
+            resultDelay: live?.resultDelay ?? 0,
             escrow: live?.escrow ?? null,
             chainId: live?.chainId ?? 137,
             bzb: BZB,

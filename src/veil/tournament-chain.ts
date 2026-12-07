@@ -311,16 +311,29 @@ export async function readBoundState(chainTid: bigint, client = escrowClient(), 
 }
 
 /** Config-level chain reads that a public GET would otherwise re-fire every time. */
-let configCache: { at: number; fee: number | null; signerOk: boolean } | null = null;
+let configCache: { at: number; fee: number | null; signerOk: boolean; delay: number } | null = null;
+let delayCache: number | null = null;
+
+/** The escrow's review window between finalize and claims (immutable, so read once). */
+export async function escrowResultDelay(client = escrowClient(), cfg = escrowConfig()): Promise<number | null> {
+  if (!cfg) return null;
+  if (delayCache !== null) return delayCache;
+  try {
+    delayCache = Number(await client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "resultDelay" }));
+    return delayCache;
+  } catch {
+    return null;
+  }
+}
 const CONFIG_TTL_MS = 60_000;
 
-export async function paidConfigSnapshot(force = false): Promise<{ feeBps: number; signerOk: boolean } | null> {
+export async function paidConfigSnapshot(force = false): Promise<{ feeBps: number; resultDelay: number; signerOk: boolean } | null> {
   const cfg = escrowConfig();
   if (!cfg) return null;
   if (!force && configCache && Date.now() - configCache.at < CONFIG_TTL_MS) {
-    return configCache.signerOk ? { feeBps: configCache.fee ?? 0, signerOk: true } : null;
+    return configCache.signerOk ? { feeBps: configCache.fee ?? 0, resultDelay: configCache.delay, signerOk: true } : null;
   }
-  const [fee, ok] = await Promise.all([escrowFeeBps(), signerMatches()]);
-  configCache = { at: Date.now(), fee, signerOk: ok };
-  return ok ? { feeBps: fee ?? 0, signerOk: true } : null;
+  const [fee, ok, delay] = await Promise.all([escrowFeeBps(), signerMatches(), escrowResultDelay()]);
+  configCache = { at: Date.now(), fee, signerOk: ok, delay: delay ?? 0 };
+  return ok ? { feeBps: fee ?? 0, resultDelay: delay ?? 0, signerOk: true } : null;
 }

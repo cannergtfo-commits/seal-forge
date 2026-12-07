@@ -7,13 +7,12 @@ import { usePlayer } from "@/veil/connect";
 import { openSession } from "@/veil/game-session";
 import { redactKey } from "@/veil/keys";
 import { readSession, writeSession } from "@/veil/session";
-import { BRACKET_SIZES, SPLIT_PRESETS, formatAmount, parseAmount, poolOf, sharesOf, type SplitPreset, type TourneyToken } from "@/veil/tournament-core";
+import { BRACKET_SIZES, SPLIT_PRESETS, formatAmount, hostPrizeFloor, parseAmount, poolOf, sharesOf, type SplitPreset, type TourneyToken } from "@/veil/tournament-core";
 import {
   approveBzbExact,
   approveCards,
   createOnChain,
   escrowCall,
-  finalizeAndClaim,
   finalizeOnly,
   joinOnChain,
   myChainState,
@@ -38,6 +37,12 @@ function cx(...parts: Array<string | false | null | undefined>) {
 
 function short(wallet: string) {
   return `${wallet.slice(0, 6)}…${wallet.slice(-4)}`;
+}
+
+/** "6 hours", "90 minutes": the escrow's review window between result and claims. */
+function reviewWindow(seconds: number): string {
+  if (seconds >= 3600 && seconds % 3600 === 0) return `${seconds / 3600} hour${seconds === 3600 ? "" : "s"}`;
+  return `${Math.round(seconds / 60)} minutes`;
 }
 
 function amount(wei: string, token: TourneyToken) {
@@ -78,11 +83,26 @@ function placeName(p: number) {
   return ["Champion", "Runner-up", "3rd", "4th", "5th", "6th", "7th", "8th"][p] ?? `${p + 1}th`;
 }
 
+/** Why a paid tournament is refunding, in player words. */
+const REFUND_WHY: Record<string, string> = {
+  underfilled: "Not enough players joined.",
+  cancelled: "The tournament was cancelled.",
+  expired: "No result landed in time.",
+  vetoed: "The posted result was vetoed during its review window.",
+  "signer-retired": "The results key for this tournament was rotated, so it can only refund.",
+  "signer-mismatch": "This server cannot sign results for this tournament, so it can only refund.",
+};
+
 function statusLabel(t: TourneySummary): { text: string; cls: string } {
   if (t.status === "open") return { text: "Sign-ups open", cls: "" };
   if (t.status === "running") return { text: "Live", cls: "tn-badge-live" };
-  if (t.status === "done") return { text: "Finished", cls: "" };
-  if (t.status === "refund") return { text: t.note === "underfilled" ? "Did not fill · refunds" : "Refunds open", cls: "" };
+  if (t.status === "done") return t.claimableAt && Date.parse(t.claimableAt) > Date.now() ? { text: "Result under review", cls: "" } : { text: "Finished", cls: "" };
+  if (t.status === "refund") {
+    if (t.note === "underfilled") return { text: "Did not fill · refunds", cls: "" };
+    if (t.note === "vetoed") return { text: "Result vetoed · refunds", cls: "" };
+    if (t.note === "signer-retired" || t.note === "signer-mismatch") return { text: "Signer rotated · refunds", cls: "" };
+    return { text: "Refunds open", cls: "" };
+  }
   if (t.status === "pending") return { text: "Awaiting escrow", cls: "" };
   return { text: "Cancelled", cls: "" };
 }
@@ -113,7 +133,7 @@ export function Tournaments({ onBack }: { onBack: () => void }) {
   useEffect(() => {
     void tourneyConfig()
       .then(setConfig)
-      .catch(() => setConfig({ paid: false, feeBps: 0, escrow: null, chainId: 137, bzb: "", cards: [] }));
+      .catch(() => setConfig({ paid: false, feeBps: 0, resultDelay: 0, escrow: null, chainId: 137, bzb: "", cards: [] }));
   }, []);
 
   useEffect(() => {
@@ -531,7 +551,12 @@ export function CreateForm({ config, onCreated }: { config: TourneyConfig | null
     }
   }
 
-  const canNext = step === 0 ? name.trim().length >= 3 : step === 1 ? !paid || buyInWei > 0n || guaranteedWei > 0n || prizes.length > 0 || bonus.length > 0 : true;
+  const minField = Math.max(2, SPLIT_PRESETS[split].bps.length);
+  // L-2: when buy-ins go to the host, the prize must cover the smallest field's buy-ins (the escrow enforces this too).
+  const hostFloor = paid && !toPool && buyInWei > 0n ? hostPrizeFloor(buyInWei, minField) : 0n;
+  const underFloor = hostFloor > 0n && guaranteedWei < hostFloor;
+  const canNext =
+    step === 0 ? name.trim().length >= 3 : step === 1 ? (!paid || buyInWei > 0n || guaranteedWei > 0n || prizes.length > 0 || bonus.length > 0) && !underFloor : true;
   const feeBps = paid && config?.paid ? (config.feeBps ?? 0) : 0;
   const estPool = poolOf({ buyIn: buyInWei, guaranteed: guaranteedWei, buyInsToPool: toPool }, seats, feeBps);
   const feeNote =
@@ -622,12 +647,22 @@ export function CreateForm({ config, onCreated }: { config: TourneyConfig | null
                     </button>
                   ))}
                 </div>
-                {poolMode === "fixed" && <span className="tn-note">You fund the prize now. Buy-ins go to you as host after the final.</span>}
+                {poolMode === "fixed" && (
+                  <span className="tn-note tn-warn">
+                    You fund the prize now and every buy-in goes to you after the final. Players see this before they join. Your prize must be at least {minField} buy-ins
+                    {buyInWei > 0n ? ` (${formatAmount(hostFloor)} ${UNIT[token]})` : ""}, so the smallest field never pays you more than it can win.
+                  </span>
+                )}
               </div>
               {needsPool && (
                 <label className="tn-label">
                   Your guaranteed prize ({UNIT[token]})
                   <input className="tn-input" inputMode="decimal" value={guaranteed} onChange={(e) => setGuaranteed(e.target.value)} />
+                  {underFloor && (
+                    <span className="text-xs text-danger">
+                      At least {formatAmount(hostFloor)} {UNIT[token]} ({minField} × the buy-in) when buy-ins go to you.
+                    </span>
+                  )}
                 </label>
               )}
             </>
@@ -683,6 +718,7 @@ export function CreateForm({ config, onCreated }: { config: TourneyConfig | null
               <TxSteps steps={steps.length ? steps : txPlan().map((label) => ({ label, state: "todo" }))} />
               <p className="tn-note">
                 {GAS_NOTE} Approvals let the escrow take only what you set here. Funds sit in the escrow: you can cancel before the start for a full refund to everyone, and if the bracket does not fill or no result lands in time, everyone refunds and you reclaim your prize.{feeNote}
+                {config?.resultDelay ? ` Prizes unlock ${reviewWindow(config.resultDelay)} after the result is posted; in that window a wrong result can be vetoed, which refunds everyone in full.` : ""}
               </p>
             </>
           ) : (
@@ -827,6 +863,13 @@ export function TourneyView({ id, config, onBack, onPlay }: { id: string; config
 
   const paid = t ? t.token !== "free" : false;
   const escrow = t?.escrow ?? config?.escrow ?? null;
+  // Re-read the escrow every 15 s while a result is posted or refunds are open (veto, claim window, refunds).
+  const [chainPulse, setChainPulse] = useState(0);
+  useEffect(() => {
+    if (!paid || !t || !["done", "refund"].includes(t.status)) return;
+    const timer = window.setInterval(() => setChainPulse((n) => n + 1), 15_000);
+    return () => window.clearInterval(timer);
+  }, [paid, t?.status]);
   useEffect(() => {
     if (!t || !paid || !t.chainTid || !escrow || !auth.address) return;
     if (!["done", "refund", "cancelled", "open", "running"].includes(t.status)) return;
@@ -837,7 +880,7 @@ export function TourneyView({ id, config, onBack, onPlay }: { id: string; config
     return () => {
       cancel = true;
     };
-  }, [t?.status, t?.chainTid, escrow, auth.address, paid, busy]);
+  }, [t?.status, t?.chainTid, escrow, auth.address, paid, busy, chainPulse]);
 
   async function run(job: () => Promise<void>) {
     setBusy(true);
@@ -961,7 +1004,12 @@ export function TourneyView({ id, config, onBack, onPlay }: { id: string; config
                   </span>
                 </div>
               ))}
-              {paid && !t.buyInsToPool && BigInt(t.buyIn) > 0n && <p className="tn-note">Buy-ins go to the host; the prize is the host's guaranteed pool.</p>}
+              {paid && !t.buyInsToPool && BigInt(t.buyIn) > 0n && (
+                <p className="tn-note tn-warn">
+                  Heads up: the host keeps every buy-in ({amount(t.buyIn, t.token)} each). Winners share only the host&apos;s prize of {amount(t.guaranteed, t.token)}
+                  {t.cardPrizes.length ? " plus the card prizes" : ""}.
+                </p>
+              )}
             </div>
           </section>
 
@@ -1001,7 +1049,7 @@ export function TourneyView({ id, config, onBack, onPlay }: { id: string; config
                 <>
                   <p className="tn-note">
                     {paid
-                      ? `${t.token === "bzb" && BigInt(t.buyIn) > 0n ? "Two steps: approve the exact buy-in, then join." : "One transaction: join and pay."} ${GAS_NOTE} Your buy-in is held by the escrow, not the host.${config?.feeBps ? ` A ${config.feeBps / 100}% platform fee comes out of buy-ins only when prizes are paid — refunds are always 100%.` : ""}`
+                      ? `${t.token === "bzb" && BigInt(t.buyIn) > 0n ? "Two steps: approve the exact buy-in, then join." : "One transaction: join and pay."} ${GAS_NOTE} Your buy-in is held by the escrow, not the host.${config?.feeBps ? ` A ${config.feeBps / 100}% platform fee comes out of buy-ins only when prizes are paid — refunds are always 100%.` : ""}${config?.resultDelay ? ` Prizes unlock ${reviewWindow(config.resultDelay)} after the result is posted.` : ""}`
                       : "Free to join. No transactions."}
                   </p>
                   <TxSteps steps={steps} />
@@ -1162,44 +1210,88 @@ function ClaimPanel({
   run: (job: () => Promise<void>) => Promise<void>;
   localKey: `0x${string}` | null;
 }) {
+  const now = useNow(1_000);
   const tid = t.chainTid!;
   const rows: ReactNode[] = [];
   const sig = t.resultSig as `0x${string}` | null;
   const finalized = chain.status === 2;
-  if (t.status === "done" && sig && t.winners) {
+  // Chain time, not device time: the escrow decides when claims open.
+  const chainNow = Math.floor(now / 1000) + chain.clockSkew;
+  const waitLeft = finalized ? chain.claimableAt - chainNow : 0;
+  const claimsOpen = finalized && waitLeft <= 0;
+  const opensAt = chain.claimableAt ? new Date((chain.claimableAt - chain.clockSkew) * 1000) : null;
+  const myBit = myPlace !== null ? 1 << myPlace : 0;
+  const myCards = myPlace !== null ? t.cardPrizes.filter((c) => c.place === myPlace) : [];
+
+  if (t.status === "done" && sig && t.winners && chain.status !== 3) {
+    // Step 1: anyone posts the signed result. That starts the review window.
+    if (!finalized) {
+      rows.push(
+        <div key="post" className="tn-callout">
+          <p className="tn-kicker">STEP 1 OF 2 · POST THE RESULT</p>
+          <p className="text-sm text-bone">
+            The server signed the final standings. Posting them to the escrow starts a review window; prizes can be claimed once it ends. Anyone can post it, and it only needs to happen once.
+          </p>
+          <p className="tn-note">{GAS_NOTE}</p>
+          <div className="tn-actions">
+            <button type="button" className="veil-btn veil-btn-primary" disabled={busy} onClick={() => void run(async () => void (await finalizeOnly(localKey, escrow, tid, t.winners!, sig)))}>
+              Post the result
+            </button>
+          </div>
+        </div>,
+      );
+    }
+    // Step 2: under review, then claim.
+    if (finalized && !claimsOpen) {
+      rows.push(
+        <div key="review" className="tn-callout">
+          <p className="tn-kicker">STEP 2 OF 2 · CLAIMS OPEN IN</p>
+          <p className="tn-countdown" aria-live="polite">
+            {countdown((chain.claimableAt - chain.clockSkew) * 1000, now)}
+          </p>
+          <p className="tn-note">
+            {opensAt ? `At ${opensAt.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}. ` : ""}
+            The result is under review. If it were wrong, the Seal Forge Safe can veto it in this window, and then every player gets a 100% refund. No one, including the Safe, can take the prize pool.
+          </p>
+        </div>,
+      );
+    }
     if (myPlace !== null && !chain.placeClaimed[myPlace]) {
-      const cards = t.cardPrizes.filter((c) => c.place === myPlace);
       rows.push(
         <div key="prize" className="tn-callout">
           <p className="tn-kicker">YOU PLACED {placeName(myPlace).toUpperCase()}</p>
           <p className="tn-callout-big">
             {amount(shares[myPlace]!.toString(), t.token)}
-            {cards.map((c) => ` + ${c.amount}× ${c.name}`).join("")}
+            {myCards.map((c) => ` + ${c.amount}× ${c.name}`).join("")}
           </p>
-          <p className="tn-note">{finalized ? "One transaction sends your prize to this wallet." : "One transaction posts the signed result to the escrow and sends your prize."} {GAS_NOTE}</p>
+          <p className="tn-note">{claimsOpen ? `One transaction sends your prize to this wallet. ${GAS_NOTE}` : finalized ? "Your claim button unlocks when the countdown ends." : "Post the result first, then claim after the review window."}</p>
           <div className="tn-actions">
-            <button
-              type="button"
-              className="veil-btn veil-btn-primary"
-              disabled={busy}
-              onClick={() => void run(async () => void (finalized ? await escrowCall(localKey, escrow, "claim", tid) : await finalizeAndClaim(localKey, escrow, tid, t.winners!, sig)))}
-            >
+            <button type="button" className="veil-btn veil-btn-primary" disabled={busy || !claimsOpen} onClick={() => void run(async () => void (await escrowCall(localKey, escrow, "claim", tid)))}>
               <Trophy className="h-4 w-4" aria-hidden />
               Claim prize
             </button>
+            {myCards.length > 0 && (
+              <button type="button" className="veil-btn" disabled={busy || !claimsOpen} onClick={() => void run(async () => void (await escrowCall(localKey, escrow, "claimTokensOnly", tid)))}>
+                Claim {UNIT[t.token]} only
+              </button>
+            )}
           </div>
+          {myCards.length > 0 && <p className="tn-note">Use &ldquo;{UNIT[t.token]} only&rdquo; if this wallet cannot hold card NFTs; your cards stay claimable later.</p>}
+        </div>,
+      );
+    } else if (myPlace !== null && chain.cardsPending & myBit) {
+      rows.push(
+        <div key="cards" className="tn-actions">
+          <button type="button" className="veil-btn veil-btn-primary" disabled={busy} onClick={() => void run(async () => void (await escrowCall(localKey, escrow, "claimCards", tid)))}>
+            Claim your prize cards
+          </button>
         </div>,
       );
     } else if (myPlace !== null) rows.push(<p key="claimed" className="text-sm text-bone">Prize claimed. Well fought.</p>);
     if (chain.entrant && t.joinerBonus.length && !chain.bonusClaimed) {
       rows.push(
         <div key="bonus" className="tn-actions">
-          {!finalized && (
-            <button type="button" className="veil-btn" disabled={busy} onClick={() => void run(async () => void (await finalizeOnly(localKey, escrow, tid, t.winners!, sig)))}>
-              Post the result
-            </button>
-          )}
-          <button type="button" className="veil-btn veil-btn-primary" disabled={busy || !finalized} onClick={() => void run(async () => void (await escrowCall(localKey, escrow, "claimJoinerBonus", tid)))}>
+          <button type="button" className="veil-btn veil-btn-primary" disabled={busy || !claimsOpen} onClick={() => void run(async () => void (await escrowCall(localKey, escrow, "claimJoinerBonus", tid)))}>
             Claim joiner bonus
           </button>
         </div>,
@@ -1208,21 +1300,23 @@ function ClaimPanel({
     if (t.you?.creator && !chain.hostClaimed && finalized && (!t.buyInsToPool || t.joinerBonus.length > 0)) {
       rows.push(
         <div key="host" className="tn-actions">
-          <button type="button" className="veil-btn" disabled={busy} onClick={() => void run(async () => void (await escrowCall(localKey, escrow, "claimHost", tid)))}>
+          <button type="button" className="veil-btn" disabled={busy || !claimsOpen} onClick={() => void run(async () => void (await escrowCall(localKey, escrow, "claimHost", tid)))}>
             Claim host share
           </button>
         </div>,
       );
     }
-    if (!finalized && myPlace === null && !t.you?.creator) rows.push(<p key="wait" className="tn-note">Waiting for the winners to claim. Anyone can post the result.</p>);
-  } else if (t.status === "done") {
+    if (claimsOpen && myPlace === null && !t.you?.creator) rows.push(<p key="wait" className="tn-note">Claims are open. Winners collect their prizes from the escrow.</p>);
+  } else if (t.status === "done" && chain.status !== 3) {
     rows.push(<p key="sign" className="tn-note">The result is being signed. Refresh in a moment.</p>);
   }
+  const why = REFUND_WHY[t.note] ?? (chain.status === 3 && chain.claimableAt > 0 ? REFUND_WHY.vetoed : "No result landed in time.");
   if (chain.refundable) {
     if (chain.entrant && !chain.refunded && BigInt(t.buyIn) > 0n) {
       rows.push(
         <div key="refund" className="tn-callout">
-          <p className="text-sm text-bone">{t.note === "underfilled" ? "Not enough players joined." : t.note === "cancelled" ? "The host cancelled." : "No result landed in time."} Your buy-in is waiting in the escrow.</p>
+          <p className="tn-kicker">REFUND · 100%</p>
+          <p className="text-sm text-bone">{why} Your full buy-in is waiting in the escrow.</p>
           <div className="tn-actions">
             <button type="button" className="veil-btn veil-btn-primary" disabled={busy} onClick={() => void run(async () => void (await escrowCall(localKey, escrow, "refund", tid)))}>
               Refund {amount(t.buyIn, t.token)}
@@ -1231,6 +1325,7 @@ function ClaimPanel({
         </div>,
       );
     } else if (chain.refunded) rows.push(<p key="refunded" className="text-sm text-bone">Buy-in refunded.</p>);
+    else if (chain.entrant) rows.push(<p key="why" className="tn-note">{why}</p>);
     if (t.you?.creator && !chain.hostClaimed) {
       rows.push(
         <div key="reclaim" className="tn-actions">
@@ -1240,6 +1335,13 @@ function ClaimPanel({
         </div>,
       );
     }
+  } else if (t.status === "refund" && chain.status === 1) {
+    const end = new Date(Date.parse(t.startAt) + t.playHours * 3_600_000);
+    rows.push(
+      <p key="later" className="tn-note">
+        {why} The escrow opens refunds when the play window ends ({end.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}).
+      </p>,
+    );
   }
   if (!rows.length) return null;
   return <div className="grid gap-3">{rows}</div>;

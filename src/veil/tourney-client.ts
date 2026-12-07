@@ -12,7 +12,7 @@ import { TOURNEY_ABI } from "./tournament-abi";
 import type { ChainArgs, TourneyDetail, TourneySummary } from "./tournaments";
 
 export type { ChainArgs, TourneyDetail, TourneySummary };
-export type TourneyConfig = { paid: boolean; feeBps: number; escrow: string | null; chainId: number; bzb: string; cards: string[] };
+export type TourneyConfig = { paid: boolean; feeBps: number; resultDelay: number; escrow: string | null; chainId: number; bzb: string; cards: string[] };
 
 const API = "/api/veilforge/tournament";
 
@@ -128,7 +128,7 @@ export async function joinOnChain(localKey: `0x${string}` | null, escrow: string
   return hash;
 }
 
-type Simple = "claim" | "claimJoinerBonus" | "claimHost" | "refund" | "reclaim" | "cancel";
+type Simple = "claim" | "claimTokensOnly" | "claimCards" | "claimJoinerBonus" | "claimHost" | "refund" | "reclaim" | "cancel";
 
 export async function escrowCall(localKey: `0x${string}` | null, escrow: string, fn: Simple, chainTid: string): Promise<Hash> {
   const { address, wallet } = await playerClient(localKey);
@@ -138,16 +138,11 @@ export async function escrowCall(localKey: `0x${string}` | null, escrow: string,
   return hash;
 }
 
-/** Submit the server-signed result (if nobody has yet) and claim this wallet's prize in one transaction. */
-export async function finalizeAndClaim(localKey: `0x${string}` | null, escrow: string, chainTid: string, winners: string[], signature: `0x${string}`): Promise<Hash> {
-  const { address, wallet } = await playerClient(localKey);
-  const args = [BigInt(chainTid), winners.map((w) => getAddress(w)), signature] as const;
-  await polygonClient.simulateContract({ account: address, address: getAddress(escrow), abi: TOURNEY_ABI, functionName: "finalizeAndClaim", args });
-  const hash = await sendGame(localKey, address, (nonce) => wallet.writeContract({ address: getAddress(escrow), abi: TOURNEY_ABI, functionName: "finalizeAndClaim", args, nonce }));
-  await mined(hash, address);
-  return hash;
-}
-
+/**
+ * Post the server-signed result. This starts the escrow's review window (resultDelay, 6 h on mainnet);
+ * prizes are claimed with escrowCall("claim") once claimableAt has passed. finalizeAndClaim is not used:
+ * with a review window it can never complete in one transaction.
+ */
 export async function finalizeOnly(localKey: `0x${string}` | null, escrow: string, chainTid: string, winners: string[], signature: `0x${string}`): Promise<Hash> {
   const { address, wallet } = await playerClient(localKey);
   const args = [BigInt(chainTid), winners.map((w) => getAddress(w)), signature] as const;
@@ -166,20 +161,41 @@ export type MyChainState = {
   hostClaimed: boolean;
   placeClaimed: boolean[];
   winners: string[];
+  /** Unix seconds when claims open (0 until a result is posted). */
+  claimableAt: number;
+  /** Places whose cards wait for claimCards (bitmask). */
+  cardsPending: number;
+  /** Chain time minus this device's clock, in seconds (keeps the countdown honest under clock skew). */
+  clockSkew: number;
 };
 
 export async function myChainState(escrow: string, chainTid: string, me: string): Promise<MyChainState> {
   const address = getAddress(escrow);
   const id = BigInt(chainTid);
   const player = getAddress(me);
-  const [full, refundable, entrant, refunded, bonusClaimed] = await Promise.all([
+  const [full, refundable, entrant, refunded, bonusClaimed, claimableAt, cardsPending, block] = await Promise.all([
     polygonClient.readContract({ address, abi: TOURNEY_ABI, functionName: "getTournament", args: [id] }),
     polygonClient.readContract({ address, abi: TOURNEY_ABI, functionName: "isRefundable", args: [id] }),
     polygonClient.readContract({ address, abi: TOURNEY_ABI, functionName: "isEntrant", args: [id, player] }),
     polygonClient.readContract({ address, abi: TOURNEY_ABI, functionName: "refunded", args: [id, player] }),
     polygonClient.readContract({ address, abi: TOURNEY_ABI, functionName: "bonusClaimed", args: [id, player] }),
+    polygonClient.readContract({ address, abi: TOURNEY_ABI, functionName: "claimableAt", args: [id] }),
+    polygonClient.readContract({ address, abi: TOURNEY_ABI, functionName: "cardsPending", args: [id] }),
+    polygonClient.getBlock({ blockTag: "latest" }),
   ]);
   const [t, split, , , winners] = full as unknown as [{ status: number; hostClaimed: boolean }, readonly number[], unknown, unknown, readonly string[]];
   const placeClaimed = await Promise.all(split.map((_, p) => polygonClient.readContract({ address, abi: TOURNEY_ABI, functionName: "placeClaimed", args: [id, BigInt(p)] }) as Promise<boolean>));
-  return { status: Number(t.status), refundable: refundable as boolean, entrant: entrant as boolean, refunded: refunded as boolean, bonusClaimed: bonusClaimed as boolean, hostClaimed: t.hostClaimed, placeClaimed, winners: [...winners] };
+  return {
+    status: Number(t.status),
+    refundable: refundable as boolean,
+    entrant: entrant as boolean,
+    refunded: refunded as boolean,
+    bonusClaimed: bonusClaimed as boolean,
+    hostClaimed: t.hostClaimed,
+    placeClaimed,
+    winners: [...winners],
+    claimableAt: Number(claimableAt as bigint),
+    cardsPending: Number(cardsPending as bigint),
+    clockSkew: Number(block.timestamp) - Math.floor(Date.now() / 1000),
+  };
 }

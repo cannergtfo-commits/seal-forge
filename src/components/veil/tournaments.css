@@ -368,6 +368,21 @@
   color: var(--color-ash);
   line-height: 1.45;
 }
+.tn-warn {
+  display: block;
+  padding: 0.5rem 0.65rem;
+  border-left: 3px solid var(--color-brass);
+  border-radius: 0.3rem;
+  background: rgb(227 160 74 / 9%);
+  color: var(--color-bone);
+}
+.tn-countdown {
+  font-family: var(--font-display);
+  font-size: 1.35rem;
+  letter-spacing: 0.04em;
+  color: var(--color-brass);
+  font-variant-numeric: tabular-nums;
+}
 
 /* Detail */
 .tn-detail-top {
