@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { GraduationCap, KeyRound, Layers, Library, Package, ScrollText, Shield, Swords, User, Wallet } from "lucide-react";
+import { GraduationCap, KeyRound, Layers, Library, Package, ScrollText, Shield, Swords, Trophy, User, Wallet } from "lucide-react";
 import { BzbBox } from "@/components/veil/bzb-box";
 import { ConnectButton } from "@/components/veil/connect-button";
 import { CardBack, CardFace } from "@/components/veil/card";
@@ -7,6 +7,7 @@ import { DeckForge, SealMark } from "@/components/veil/deck";
 import { Market } from "@/components/veil/market";
 import { NewPlayer } from "@/components/veil/new-player";
 import { Ranked } from "@/components/veil/ranked";
+import { Tournaments } from "@/components/veil/tournaments";
 import { StageShop } from "@/components/veil/stages";
 import { PackOpen } from "@/components/veil/pack-open";
 import { PackSupply } from "@/components/veil/pack-supply";
@@ -34,7 +35,7 @@ import { isApk } from "@/veil/shell";
 import { readSession } from "@/veil/session";
 import { isAddress } from "viem";
 
-type Screen = "home" | "start" | "duel" | "ranked" | "fight" | "packs" | "binder" | "codex" | "market" | "profile" | "deck" | "stages" | "wallet" | "rules" | "tutorial";
+type Screen = "home" | "start" | "duel" | "ranked" | "tournaments" | "fight" | "packs" | "binder" | "codex" | "market" | "profile" | "deck" | "stages" | "wallet" | "rules" | "tutorial";
 
 function cx(...parts: Array<string | false | null | undefined>) {
   return parts.filter(Boolean).join(" ");
@@ -166,7 +167,7 @@ export function VeilApp() {
   useEffect(() => () => scoreRef.current?.stop(), []);
 
   useEffect(() => {
-    if (screen !== "fight" && screen !== "ranked" && screen !== "tutorial") stopArenaMusic();
+    if (screen !== "fight" && screen !== "ranked" && screen !== "tournaments" && screen !== "tutorial") stopArenaMusic();
   }, [screen]);
 
   useEffect(() => {
@@ -339,6 +340,10 @@ export function VeilApp() {
                 <Swords className="h-4 w-4" aria-hidden />
                 Find a match
               </button>
+              <button type="button" className="veil-btn" disabled={!ready} onClick={() => setScreen("tournaments")}>
+                <Trophy className="h-4 w-4" aria-hidden />
+                Tournaments
+              </button>
               <button type="button" className="veil-btn" disabled={!ready} onClick={() => gated("market")}>
                 Market
               </button>
@@ -412,6 +417,7 @@ export function VeilApp() {
       {screen === "start" && <NewPlayer onBack={() => setScreen("home")} onWallet={() => setScreen("wallet")} />}
 
       {screen === "ranked" && <Ranked onBack={() => setScreen("home")} />}
+      {screen === "tournaments" && <Tournaments onBack={() => setScreen("home")} />}
       {screen === "profile" && <Profile onBack={() => setScreen("home")} onDeck={() => setScreen("deck")} onTutorial={startTutorial} />}
 
       {screen === "tutorial" && <GuidedDuel onExit={() => setScreen("home")} onPractice={() => setScreen("duel")} />}

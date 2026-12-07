@@ -161,7 +161,10 @@ function viewAsMatch(view: View): Match {
   };
 }
 
-export function Ranked({ onBack }: { onBack: () => void }) {
+/** Tournament mode: the bracket screen opens Ranked for one match at a private '#' table. */
+export type TourneySeat = { id: string; title: string; rival: string };
+
+export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: TourneySeat }) {
   const { key, address: player } = usePlayer();
   const address = player ?? "";
   const [faction, setFaction] = useState<Faction>("elf");
@@ -569,6 +572,40 @@ export function Ranked({ onBack }: { onBack: () => void }) {
 
   enterRef.current = enter;
 
+  async function takeTourneySeat() {
+    if (!tourney) return;
+    await gate.current;
+    armArenaMusic();
+    setBusy(true);
+    setError(null);
+    try {
+      const body = await seatBody();
+      if (!body.token) {
+        setError("Sign in first: tournament matches count only for signed-in wallets.");
+        return;
+      }
+      const res = await fetch("/api/veilforge/queue", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op: "tourney", ...body, tournament: tourney.id }),
+      });
+      const data = (await res.json()) as { view?: View | null; error?: string; deck?: string; epoch?: number };
+      if (data.error) setError(data.error);
+      else {
+        noteDeck(data.deck);
+        if (typeof data.epoch === "number" && data.epoch > 0) seatEpoch.current = data.epoch;
+        queueSeat.current = body.id;
+        setHostCode("");
+        setId(body.id);
+        if (data.view) setView(data.view);
+      }
+    } catch {
+      setError("Could not reach the tournament table.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function leave(opts?: { keepBoard?: boolean }) {
     pollGen.current += 1;
     seekingPlayer.current = false;
@@ -806,13 +843,22 @@ export function Ranked({ onBack }: { onBack: () => void }) {
           void leave({ keepBoard: true });
         }}
         stage={view.stage ?? (stageOwned.includes(stageOn) ? stageOn : 0)}
-        onRematch={() => {
-          void leave();
-          setView(null);
-          setClaim(null);
-        }}
+        onRematch={
+          tourney
+            ? undefined
+            : () => {
+                void leave();
+                setView(null);
+                setClaim(null);
+              }
+        }
         winnerExtra={
           <div className="mt-3">
+            {tourney && (
+              <p className="mb-2 text-sm text-bone">
+                {view.winner === view.you ? "You advance in the bracket." : "Your tournament run ends here."} Back takes you to the bracket for {tourney.title}.
+              </p>
+            )}
             <p className="text-sm text-ash">Signed-in accounts gain 20 XP for a win and lose 10 XP for a loss.</p>
             {xpNote && <p className="mt-2 text-sm text-bone">{xpNote}</p>}
             {view.winner === view.you && claim && (
@@ -832,6 +878,87 @@ export function Ranked({ onBack }: { onBack: () => void }) {
           </div>
         }
       />
+    );
+  }
+
+  if (tourney) {
+    return (
+      <>
+        <header className="mx-auto flex w-full max-w-5xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <button type="button" className="veil-btn" onClick={() => { void leave(); onBack(); }}>
+              Back
+            </button>
+            <div>
+              <p className="text-xs tracking-widest text-brass">TOURNAMENT MATCH</p>
+              <h1 className="text-lg font-medium leading-tight">{tourney.title}</h1>
+            </div>
+          </div>
+        </header>
+        <main className="mx-auto grid max-w-5xl gap-4 px-4 pb-10">
+          <section className="rounded-md border border-brass bg-panel p-4">
+            <p className="text-sm leading-relaxed text-ash">
+              Your bracket opponent is <span className="text-bone">{tourney.rival}</span>. Pick a seal and deck, then take your seat. The match starts as soon as both of you are seated. If your rival never sits down, you win by forfeit when the check-in timer runs out. Leaving a match counts as a loss.
+            </p>
+            {!signedIn && address && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <p className="text-sm text-bone">Sign in so this match counts.</p>
+                <button type="button" className="veil-btn veil-btn-primary" disabled={busy || signing} onClick={() => void signInForXp()}>
+                  {signing ? "Signing…" : "Sign in"}
+                </button>
+              </div>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              {SEALS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={faction === item.id ? "veil-btn veil-btn-primary" : "veil-btn"}
+                  disabled={Boolean(id)}
+                  onClick={() => {
+                    setFaction(item.id);
+                    if (!sealed || (sealed.seal !== "veil" && item.id !== sealed.seal)) setUseSealed(false);
+                  }}
+                >
+                  {item.name}
+                </button>
+              ))}
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" className={!useSealed ? "veil-btn veil-btn-primary" : "veil-btn"} disabled={Boolean(id)} onClick={() => setUseSealed(false)}>
+                Starter deck
+              </button>
+              <button
+                type="button"
+                className={useSealed ? "veil-btn veil-btn-primary" : "veil-btn"}
+                disabled={!sealed || Boolean(id)}
+                onClick={() => {
+                  if (!sealed) return;
+                  setUseSealed(true);
+                  if (sealed.seal !== "veil") setFaction(sealed.seal);
+                }}
+              >
+                {sealed ? `Sealed · ${sealed.name || "Deck"}` : "No sealed deck"}
+              </button>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              {!id ? (
+                <button type="button" className="veil-btn veil-btn-primary" disabled={busy || !signedIn} onClick={() => void takeTourneySeat()}>
+                  {busy ? "Seating…" : "Take your seat"}
+                </button>
+              ) : (
+                <>
+                  <p className="text-sm text-bone">Seated. Waiting for {tourney.rival}…</p>
+                  <button type="button" className="veil-btn" onClick={() => void leave()}>
+                    Stand up
+                  </button>
+                </>
+              )}
+            </div>
+          </section>
+          {error && <p className="text-sm text-danger">{error}</p>}
+        </main>
+      </>
     );
   }
 
