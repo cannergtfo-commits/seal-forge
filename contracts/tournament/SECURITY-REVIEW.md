@@ -18,7 +18,7 @@
 
 ## Method
 1. Manual line-by-line review against the checklist below.
-2. Static analysis: **Slither 0.10.x** (102 detectors) and **Aderyn 0.6.8**.
+2. Static analysis: **Slither 0.11.6** (102 detectors) and **Aderyn 0.6.8**.
 3. Tests: 38 unit/edge tests, 8 fee tests (incl. a fee-conservation fuzz), and a stateful **invariant suite** (256 runs × depth 150 = 38,400 random calls, `fail_on_revert = true`, 0 reverts) with a handler that drives create / join / warp / cancel / finalize (signed) / claim / claimHost / refund / reclaim / claimFees across 6 actors, POL and BzB. Invariants: for each token, **escrow balance == exactly what it owes** (fees accrued + unclaimed prize shares + unclaimed host take + unrefunded buy-ins + unreclaimed guarantees), and fee config fixed at 5 bps. Every handler action is exercised (logged in `afterInvariant`).
 
 ## Findings
