@@ -25,6 +25,9 @@ import {
   seatBot,
   type Act,
 } from "@/veil/rooms";
+import { getSql } from "@/lib/db";
+import { clientIp, RateLimiter, tooMany } from "@/veil/rate-limit";
+import { serverSeatTokens } from "@/veil/seat-token";
 import { ownsStage } from "@/veil/stages";
 import { tourneyTable } from "@/veil/rooms";
 import { noteTourneyScores, tourneySeat } from "@/veil/tournament-server";
@@ -73,6 +76,29 @@ async function sessionWallet(token: unknown): Promise<{ address: string; mmr: nu
   const profile = await profileByToken(token).catch(() => null);
   return profile && isAddress(profile.address) ? { address: getAddress(profile.address), mmr: profile.mmr } : { address: "", mmr: MMR_START };
 }
+
+/** Session wallet for seat checks, cached briefly (polls run every second). "" = no valid session. */
+const sessionCache = new Map<string, { at: number; address: string }>();
+async function seatWallet(token: unknown): Promise<string> {
+  if (typeof token !== "string" || !token || token === "device") return "";
+  const hit = sessionCache.get(token);
+  if (hit && Date.now() - hit.at < 30_000) return hit.address;
+  const { address } = await sessionWallet(token);
+  if (sessionCache.size > 20_000) sessionCache.clear();
+  sessionCache.set(token, { at: Date.now(), address: address.toLowerCase() });
+  return address.toLowerCase();
+}
+
+/** L-4: the id must be one this server issued to the caller's session wallet ("" for guests). */
+async function seatOk(id: string, token: unknown): Promise<boolean> {
+  const tokens = await serverSeatTokens(getSql);
+  return tokens.check(id, await seatWallet(token));
+}
+
+const badSeat = () => Response.json({ error: "Your seat expired or belongs to another session. Press again to get a new seat.", seat: "invalid" }, { status: 401 });
+
+const seatLimiter = new RateLimiter();
+const SEAT_LIMIT = { max: 30, windowMs: 60_000 };
 
 async function readSeat(body: { name?: string; faction?: string; address?: string; token?: string; deck?: unknown; stage?: unknown }): Promise<
   | { error: string; status: number }
@@ -123,6 +149,8 @@ export const Route = createFileRoute("/api/veilforge/queue")({
         const url = new URL(request.url);
         if (url.searchParams.get("list") === "1") return Response.json({ lobbies: listLobbies() });
         const id = url.searchParams.get("id") ?? "";
+        const session = request.headers.get("x-seal-session") ?? url.searchParams.get("token") ?? "";
+        if (!(await seatOk(id, session))) return Response.json({ status: "missing", waitMs: 0, view: null, seat: "invalid" });
         const found = pollQueue(id);
         await finish(id);
         const claim = await signedClaim(id);
@@ -144,8 +172,16 @@ export const Route = createFileRoute("/api/veilforge/queue")({
           epoch?: number;
           tournament?: string;
         };
+        if (body.op === "seat") {
+          // Seat ids are minted here and bound to the caller's session wallet (L-4).
+          const key = `seat:${clientIp(request)}`;
+          if (!seatLimiter.take(key, SEAT_LIMIT)) return tooMany(seatLimiter.retryAfter(key, SEAT_LIMIT));
+          const tokens = await serverSeatTokens(getSql);
+          return Response.json({ id: tokens.issue(await seatWallet(body.token)) });
+        }
         const id = body.id ?? "";
         if (!id || id.length > 40) return Response.json({ error: "Missing player." }, { status: 400 });
+        if (!(await seatOk(id, body.token))) return badSeat();
         if (body.op === "leave") {
           leaveSeat(id, body.epoch);
           await finish(id);

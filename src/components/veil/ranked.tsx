@@ -74,13 +74,42 @@ const rewardsAbi = [
   },
 ] as const;
 
-function seatId(): string {
-  const key = "veilforge-seat";
-  const existing = sessionStorage.getItem(key);
-  if (existing) return existing;
-  const next = `p${Math.random().toString(36).slice(2, 10)}`;
-  sessionStorage.setItem(key, next);
-  return next;
+const SEAT_KEY = "veilforge-seat-v2";
+
+function clearSeat() {
+  try {
+    sessionStorage.removeItem(SEAT_KEY);
+    sessionStorage.removeItem("veilforge-seat");
+  } catch {
+    /* storage blocked: the next seat request asks the server again */
+  }
+}
+
+/**
+ * The queue seat id comes from the server and is bound to this session's wallet (or to "guest"),
+ * so nobody can choose, guess or replay someone else's seat. Reused across reconnects in this tab.
+ */
+async function seatId(token?: string): Promise<string> {
+  const bound = token ? (readSession()?.address ?? "").toLowerCase() : "";
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SEAT_KEY) ?? "null") as { id?: unknown; bound?: unknown } | null;
+    if (saved && typeof saved.id === "string" && saved.bound === bound) return saved.id;
+  } catch {
+    /* unreadable: ask for a fresh one */
+  }
+  const res = await fetch("/api/veilforge/queue", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ op: "seat", token }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
+  if (!data.id) throw new Error(data.error || "The queue did not give us a seat.");
+  try {
+    sessionStorage.setItem(SEAT_KEY, JSON.stringify({ id: data.id, bound }));
+  } catch {
+    /* fine: one seat per page load */
+  }
+  return data.id;
 }
 
 function flip(side: 0 | 1, you: 0 | 1): 0 | 1 {
@@ -203,6 +232,8 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
   const pollGen = useRef(0);
   const gate = useRef(Promise.resolve());
   const seatEpoch = useRef(0);
+  /** Session token the current seat is bound to (sent with act / bot / leave / poll). */
+  const seatToken = useRef<string | undefined>(undefined);
   const friendNow = useRef<typeof friend>(null);
   friendNow.current = friend;
 
@@ -312,7 +343,7 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
       void fetch("/api/veilforge/queue", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ op: "leave", id: seat, epoch }),
+        body: JSON.stringify({ op: "leave", id: seat, epoch, token: seatToken.current }),
         keepalive: true,
       }).catch(() => undefined);
     };
@@ -324,10 +355,11 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
     if (!id || id === "seeking") return;
     const gen = pollGen.current;
     const timer = window.setInterval(() => {
-      void fetch(`/api/veilforge/queue?id=${id}`)
+      void fetch(`/api/veilforge/queue?id=${id}`, { headers: seatToken.current ? { "x-seal-session": seatToken.current } : {} })
         .then((res) => res.json())
-        .then((data: { status?: string; waitMs?: number; view?: View | null; claim?: Claim | null; reward?: string; code?: string; error?: string; epoch?: number }) => {
+        .then((data: { status?: string; waitMs?: number; view?: View | null; claim?: Claim | null; reward?: string; code?: string; error?: string; epoch?: number; seat?: string }) => {
           if (gen !== pollGen.current) return;
+          if (data.seat === "invalid") clearSeat();
           if (typeof data.epoch === "number" && data.epoch > 0) seatEpoch.current = data.epoch;
           if (data.status === "missing") {
             setView((prev) => (prev && prev.winner !== null ? prev : null));
@@ -384,7 +416,8 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
       const book = address ? readBook(address) : null;
       const found = book && book.deck.length === 20 ? deckSeal(book.deck) : null;
       const deck = useSealed && found?.ok && (found.seal === faction || found.seal === "veil") ? book!.deck : null;
-      return { id: seatId(), name: book?.name || "Duelist", faction, address, deck, stage };
+      seatToken.current = undefined;
+      return { id: await seatId(), name: book?.name || "Duelist", faction, address, deck, stage };
     }
     const session = readSession();
     let name = address ? address.slice(0, 6) : "Duelist";
@@ -405,7 +438,8 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
     }
     // The server derives the wallet from this signed session; without it the seat plays as a guest (no XP or BzB).
     const token = session && session.token !== "device" && address && session.address.toLowerCase() === address.toLowerCase() ? session.token : undefined;
-    return { id: seatId(), name, faction, address, deck, stage, token };
+    seatToken.current = token;
+    return { id: await seatId(token), name, faction, address, deck, stage, token };
   }
 
   function noteDeck(deck?: string) {
@@ -469,6 +503,7 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
         body: JSON.stringify({ op: "join", ...body }),
       });
       const data = (await res.json()) as { view?: View | null; error?: string; deck?: string; epoch?: number };
+      if ((data as { seat?: string }).seat === "invalid") clearSeat();
       if (data.error) {
         setError(data.error);
         return;
@@ -482,9 +517,10 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
         const botRes = await fetch("/api/veilforge/queue", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ op: "bot", id: body.id }),
+          body: JSON.stringify({ op: "bot", id: body.id, token: seatToken.current }),
         });
         const botData = (await botRes.json()) as { view?: View | null; error?: string; epoch?: number };
+        if ((botData as { seat?: string }).seat === "invalid") clearSeat();
         if (typeof botData.epoch === "number" && botData.epoch > 0) seatEpoch.current = botData.epoch;
         if (botData.error) setError(botData.error);
         else if (botData.view) setView(botData.view);
@@ -519,6 +555,7 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
         body: JSON.stringify({ op: "host", ...body }),
       });
       const data = (await res.json()) as { view?: View | null; code?: string | null; error?: string; deck?: string; epoch?: number };
+      if ((data as { seat?: string }).seat === "invalid") clearSeat();
       if (data.error) setError(data.error);
       else {
         noteDeck(data.deck);
@@ -554,6 +591,7 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
         body: JSON.stringify({ op: "enter", ...body, code: next }),
       });
       const data = (await res.json()) as { view?: View | null; error?: string; deck?: string; epoch?: number };
+      if ((data as { seat?: string }).seat === "invalid") clearSeat();
       if (data.error) setError(data.error);
       else {
         noteDeck(data.deck);
@@ -590,6 +628,7 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
         body: JSON.stringify({ op: "tourney", ...body, tournament: tourney.id }),
       });
       const data = (await res.json()) as { view?: View | null; error?: string; deck?: string; epoch?: number };
+      if ((data as { seat?: string }).seat === "invalid") clearSeat();
       if (data.error) setError(data.error);
       else {
         noteDeck(data.deck);
@@ -626,7 +665,7 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
       ? fetch("/api/veilforge/queue", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ op: "leave", id: seat, epoch }),
+          body: JSON.stringify({ op: "leave", id: seat, epoch, token: seatToken.current }),
         }).then(
           () => undefined,
           () => undefined,
@@ -760,9 +799,10 @@ export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: Tour
     const res = await fetch("/api/veilforge/queue", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ op: "act", id, action }),
+      body: JSON.stringify({ op: "act", id, action, token: seatToken.current }),
     });
-    const data = (await res.json()) as { view?: View | null; error?: string; claim?: Claim | null; reward?: string };
+    const data = (await res.json()) as { view?: View | null; error?: string; claim?: Claim | null; reward?: string; seat?: string };
+    if (data.seat === "invalid") clearSeat();
     if (data.error) setError(data.error);
     if (data.view) setView(data.view);
     if (data.claim) setClaim(data.claim);
