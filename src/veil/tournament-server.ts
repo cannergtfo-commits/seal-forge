@@ -4,7 +4,8 @@
  */
 import { getSql } from "@/lib/db";
 import type { RoomResult } from "./integrity-store";
-import { chainEntrants, escrowConfig, readBoundState, signResult } from "./tournament-chain";
+import { chainEntrants, escrowClient, escrowConfig, readBoundState, signResult } from "./tournament-chain";
+import { scanEscrow } from "./tournament-monitor";
 import { activeIds, noteRoom, profileNames, recordRoomWin, seatForMatch, tick, type TickHooks } from "./tournaments";
 
 export function tickHooks(): TickHooks {
@@ -33,6 +34,23 @@ export function tickHooks(): TickHooks {
 
 let lastSweep = 0;
 let sweeping: Promise<void> | null = null;
+
+/**
+ * Background scheduler: ticks every active tournament every few seconds, so reads never have to
+ * (L-5: a public GET only reads the DB; chain reads happen here, cached and bounded per sweep).
+ * Started by the first request that imports the routes; one per process.
+ */
+const SCHEDULE_MS = 5_000;
+const globalRef = globalThis as typeof globalThis & { __tourneyScheduler__?: ReturnType<typeof setInterval> };
+export function startScheduler(): void {
+  if (globalRef.__tourneyScheduler__ || process.env.TOURNEY_SCHEDULER === "off") return;
+  const timer = setInterval(() => {
+    void sweep(true).catch((error) => console.error("[tourney] sweep", error));
+    void monitorTick().catch((error) => console.error("[tourney-monitor] scan", error));
+  }, SCHEDULE_MS);
+  timer.unref?.();
+  globalRef.__tourneyScheduler__ = timer;
+}
 
 /** Advance every active tournament, at most every few seconds (lazy scheduler driven by reads). */
 export function sweep(force = false): Promise<void> {
@@ -68,4 +86,23 @@ export async function noteTourneyScores(scored: RoomResult[]): Promise<void> {
     const id = await recordRoomWin(sql, result.roomId, result.address);
     if (id) await tick(sql, id, tickHooks());
   }
+}
+
+let lastScan = 0;
+let scanning: Promise<void> | null = null;
+const SCAN_MS = 30_000;
+
+/** Finalized-event monitor, run by the scheduler at most every 30 s (see tournament-monitor.ts). */
+export function monitorTick(force = false): Promise<void> {
+  const cfg = escrowConfig();
+  if (!cfg || process.env.TOURNEY_MONITOR === "off") return Promise.resolve();
+  if (scanning) return scanning;
+  if (!force && Date.now() - lastScan < SCAN_MS) return Promise.resolve();
+  lastScan = Date.now();
+  scanning = (async () => {
+    await scanEscrow({ sql: await getSql(), client: escrowClient(), escrow: cfg.escrow, chainId: cfg.chainId });
+  })().finally(() => {
+    scanning = null;
+  });
+  return scanning;
 }
