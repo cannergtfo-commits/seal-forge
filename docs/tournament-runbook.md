@@ -5,7 +5,7 @@ Operational guide for `TournamentEscrow` (owner: the Seal Forge Safe `0x0ab735d8
 ## How a payout works
 
 1. The server runs the bracket and signs an EIP-712 `Result(tournamentId, winners[])` with the **results signer**.
-2. Anyone calls `finalize(id, winners, sig)`. This starts a review window of `resultDelay` (6 hours in the deploy script; at least 1 hour is enforced on Polygon, at most 7 days).
+2. Anyone calls `finalize(id, winners, sig)`. This starts a review window of `resultDelay` (6 hours in the deploy script; at least 6 hours is enforced on Polygon by the deploy script, at most 7 days by the contract).
 3. During the window, nothing can be claimed (`ResultPending`). After `claimableAt`, winners call `claim`, entrants call `claimJoinerBonus`, the host calls `claimHost`.
 4. If the owner Safe calls `vetoResult(id)` inside the window, the tournament is cancelled and **every entrant and the host get 100% back**, with no fee.
 

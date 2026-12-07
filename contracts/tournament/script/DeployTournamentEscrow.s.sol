@@ -11,7 +11,7 @@ import {TournamentEscrow} from "../src/TournamentEscrow.sol";
 ///   RESULTS_SIGNER=0x<fresh signer> ALLOW_POLYGON_MAINNET=1 \
 ///   forge script script/DeployTournamentEscrow.s.sol --rpc-url $RPC --keystore <ks> --broadcast
 /// Optional env: ESCROW_OWNER, FEE_RECIPIENT (defaults to ESCROW_OWNER), FEE_BPS (default 5, max 500),
-///               RESULT_DELAY (seconds, default 6 hours; at least 1 hour on Polygon mainnet),
+///               RESULT_DELAY (seconds, default 6 hours; at least 6 hours on Polygon mainnet),
 ///               ALLOW_EOA_OWNER=1 (only for local tests: skips the "owner must be a contract" check; ignored on 137),
 ///               ALLOW_CUSTOM_OWNER=1 (137 only: permits an owner / fee recipient other than the Seal Forge Safe),
 ///               BZB_TOKEN, CARDS_NFT, BLAZAR_NFT, KAGE_NFT, ASHEN_NFT (overrides refused on 137).
@@ -51,7 +51,7 @@ contract DeployTournamentEscrow is Script {
             // Pin the production wiring: immutables are permanent.
             if (!vm.envOr("ALLOW_CUSTOM_OWNER", false)) require(owner == SAFE && feeRecipient == SAFE, "owner and fee recipient must be the Seal Forge Safe");
             require(bzb == BZB && cards[0] == CARDS_NFT && cards[1] == BLAZAR_NFT && cards[2] == KAGE_NFT && cards[3] == ASHEN_NFT, "token overrides refused on 137");
-            require(resultDelay >= 1 hours, "result delay below 1 hour on mainnet");
+            require(resultDelay >= 6 hours, "result delay below 6 hours on mainnet");
             (bool ok, bytes memory ret) = owner.staticcall(abi.encodeWithSignature("getThreshold()"));
             require(ok && ret.length == 32 && abi.decode(ret, (uint256)) >= 2, "owner Safe threshold must be >= 2");
             (ok, ret) = owner.staticcall(abi.encodeWithSignature("isOwner(address)", signer));
