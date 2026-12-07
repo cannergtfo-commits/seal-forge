@@ -4,14 +4,29 @@
  */
 import { getSql } from "@/lib/db";
 import type { RoomResult } from "./integrity-store";
-import { chainEntrants, escrowConfig, signResult } from "./tournament-chain";
+import { chainEntrants, escrowConfig, readBoundState, signResult } from "./tournament-chain";
 import { activeIds, noteRoom, profileNames, recordRoomWin, seatForMatch, tick, type TickHooks } from "./tournaments";
 
 export function tickHooks(): TickHooks {
   const cfg = escrowConfig();
   return {
     entrants: cfg ? async (row) => chainEntrants(BigInt(row.chainTid), { known: row.known, fromBlock: row.createBlock ? BigInt(row.createBlock) : null }) : undefined,
-    sign: cfg ? async (row, winners) => signResult(BigInt(row.chainTid), winners) : undefined,
+    sign: cfg
+      ? async (row, winners) => {
+          // Defence in depth: never sign unless the escrow still binds this tournament to us.
+          const state = await readBoundState(BigInt(row.chainTid), undefined, cfg, true);
+          if (!state?.boundOurs || state.boundRetired || state.status !== 1) return null;
+          return signResult(BigInt(row.chainTid), winners);
+        }
+      : undefined,
+    chainState: cfg
+      ? async (row) => {
+          const state = await readBoundState(BigInt(row.chainTid));
+          return state
+            ? { status: state.status, vetoed: state.vetoed, claimableAt: state.claimableAt, boundOurs: state.boundOurs, boundRetired: state.boundRetired }
+            : null;
+        }
+      : undefined,
     names: async (wallets) => profileNames(await getSql(), wallets),
   };
 }

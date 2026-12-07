@@ -262,3 +262,65 @@ export async function signerMatches(client = escrowClient(), cfg = escrowConfig(
   }
   return signerOk.ok;
 }
+
+/** Bound-signer + claim window for one tournament (drives the server's refund/sign decisions). */
+export type BoundState = {
+  status: number;
+  vetoed: boolean;
+  claimableAt: number;
+  boundSigner: Address;
+  boundOurs: boolean;
+  boundRetired: boolean;
+};
+
+const stateCache = new Map<string, { at: number; value: BoundState | null }>();
+const STATE_TTL_MS = 8_000;
+
+/** Read status / claimableAt / signerOf / retiredSigner. Cached briefly so a public GET does not hammer the RPC (L-5). */
+export async function readBoundState(chainTid: bigint, client = escrowClient(), cfg = escrowConfig(), force = false): Promise<BoundState | null> {
+  if (!cfg) return null;
+  const key = `${cfg.escrow}:${chainTid}`;
+  const hit = stateCache.get(key);
+  if (!force && hit && Date.now() - hit.at < STATE_TTL_MS) return hit.value;
+  try {
+    const [full, claimableAt, boundSigner] = await Promise.all([
+      client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "getTournament", args: [chainTid] }),
+      client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "claimableAt", args: [chainTid] }),
+      client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "signerOf", args: [chainTid] }),
+    ]);
+    const t = (full as unknown as [{ status: number; hostClaimed: boolean }, unknown, unknown, unknown, readonly Address[]])[0];
+    const status = Number(t.status);
+    const claimable = Number(claimableAt as bigint);
+    const bound = getAddress(boundSigner as Address);
+    const retired = (await client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "retiredSigner", args: [bound] })) as boolean;
+    // A Cancelled tournament whose claimableAt was set came from a veto (finalize booked the delay, then veto zeroed the pool).
+    const value: BoundState = {
+      status,
+      vetoed: status === 3 && claimable > 0,
+      claimableAt: claimable,
+      boundSigner: bound,
+      boundOurs: bound.toLowerCase() === cfg.signer.address.toLowerCase(),
+      boundRetired: retired,
+    };
+    stateCache.set(key, { at: Date.now(), value });
+    return value;
+  } catch {
+    stateCache.set(key, { at: Date.now() - STATE_TTL_MS + 1_000, value: null });
+    return null;
+  }
+}
+
+/** Config-level chain reads that a public GET would otherwise re-fire every time. */
+let configCache: { at: number; fee: number | null; signerOk: boolean } | null = null;
+const CONFIG_TTL_MS = 60_000;
+
+export async function paidConfigSnapshot(force = false): Promise<{ feeBps: number; signerOk: boolean } | null> {
+  const cfg = escrowConfig();
+  if (!cfg) return null;
+  if (!force && configCache && Date.now() - configCache.at < CONFIG_TTL_MS) {
+    return configCache.signerOk ? { feeBps: configCache.fee ?? 0, signerOk: true } : null;
+  }
+  const [fee, ok] = await Promise.all([escrowFeeBps(), signerMatches()]);
+  configCache = { at: Date.now(), fee, signerOk: ok };
+  return ok ? { feeBps: fee ?? 0, signerOk: true } : null;
+}

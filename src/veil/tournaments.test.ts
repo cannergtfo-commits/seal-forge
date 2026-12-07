@@ -7,6 +7,7 @@ import {
   placements,
   pickRandomSize,
   poolOf,
+  hostPrizeFloor,
   resolveBracket,
   rng,
   seedOrder,
@@ -60,6 +61,12 @@ describe("tournament rules", () => {
     assert.equal(validateDraft({ name: "Cup", size: 6 }).ok, false);
     assert.equal(validateDraft({ name: "Cup", token: "pol" }).ok, false, "paid needs something escrowed");
     assert.equal(validateDraft({ name: "Cup", token: "pol", buyIn: "1", buyInsToPool: false }).ok, false, "host take needs a prize");
+    // L-2: host-take needs a prize of at least buyIn * minPlayers, same as the escrow.
+    assert.equal(validateDraft({ name: "Cup", token: "pol", buyIn: "1", guaranteed: "0.000000000000000001", buyInsToPool: false }).ok, false, "dust prize refused");
+    assert.equal(validateDraft({ name: "Cup", token: "pol", buyIn: "1", guaranteed: "1.9", buyInsToPool: false }).ok, false);
+    assert.equal(validateDraft({ name: "Cup", token: "pol", buyIn: "1", guaranteed: "2", buyInsToPool: false }).ok, true);
+    assert.equal(validateDraft({ name: "Cup", token: "pol", buyIn: "1", guaranteed: "2", buyInsToPool: false, split: "top3" }).ok, false, "top 3 needs 3 buy-ins");
+    assert.equal(hostPrizeFloor(10n ** 18n, 3), 3n * 10n ** 18n);
     assert.equal(validateDraft({ name: "Cup", token: "free", cardPrizes: [{ card: "nope" }] }).ok, false);
     assert.equal(validateDraft({ name: "Cup", size: 4, split: "top4" }).ok, true);
     assert.equal(validateDraft({ name: "Cup", startInMinutes: 1 }).ok, false);
@@ -281,12 +288,14 @@ describe("tournament lifecycle (PGLite)", () => {
     // W(42) paid on chain but the app never recorded it; W(43) is in the DB but not on chain.
     await joinTournament(sql, made.id, W(43), "Ghost", { now: t0, chainVerified: true });
     const signed: string[][] = [];
+    const bound = { status: 1, vetoed: false, claimableAt: 0, boundOurs: true, boundRetired: false };
     const hooks = {
       entrants: async () => [W(41), W(42)],
       sign: async (_row: { chainTid: string }, winners: string[]) => {
         signed.push(winners);
         return "0xsig";
       },
+      chainState: async () => ({ ...bound }),
       names: async () => new Map([[W(42), "Recovered"]]),
     };
     await tick(sql, made.id, { ...hooks, now: t0 + 11 * MIN, rand: () => 0.1 });
@@ -295,7 +304,7 @@ describe("tournament lifecycle (PGLite)", () => {
     const seated = d.bracket![0]!.flatMap((m) => [m.a, m.b]).filter(Boolean).map((p) => p!.wallet).sort();
     assert.deepEqual(seated, [W(41), W(42)]);
     const final = d.bracket!.flat().find((m) => m.state === "ready")!;
-    // Nobody shows: better seat advances after the no-show window, result gets signed.
+    // Nobody shows: better seat advances after the no-show window, result gets signed once.
     await tick(sql, made.id, { ...hooks, now: t0 + 11 * MIN + 1 });
     await tick(sql, made.id, { ...hooks, now: t0 + 17 * MIN });
     d = (await tournamentDetail(sql, made.id, W(41)))!;
@@ -303,11 +312,58 @@ describe("tournament lifecycle (PGLite)", () => {
     assert.equal(d.resultSig, "0xsig");
     assert.equal(signed.length, 1);
     assert.equal(d.winners![0], final.a!.wallet);
-    // Signer key rotated before anyone posted the result: the next tick re-signs with the new key.
+    // A rotated-away bound signer opens refunds; the server never re-signs with a new key (M-2).
+    bound.boundRetired = true;
     await tick(sql, made.id, { ...hooks, sign: async () => "0xnewsig", now: t0 + 18 * MIN });
     d = (await tournamentDetail(sql, made.id, W(41)))!;
-    assert.equal(d.resultSig, "0xnewsig");
-    assert.deepEqual(d.winners, signed[0], "winners never change on re-sign");
+    assert.equal(d.status, "refund");
+    assert.equal(d.note, "signer-retired");
+    assert.equal(d.resultSig, "0xsig", "existing signature is left alone; the escrow refunds");
+    assert.equal(signed.length, 1, "no re-sign after rotation");
+  });
+
+  it("paid: an owner veto turns a finished tournament into refunds; a foreign bound signer never gets a signature", async () => {
+    const t0 = Date.now();
+    const paid = { escrow: W(0xe5), chainId: 31337 };
+    const made = await createTournament(sql, W(70), { name: "Veto Cup", token: "pol", buyIn: "1", size: 4, startInMinutes: 10 }, { paid, now: t0 });
+    assert.ok(made.ok); if (!made.ok) return;
+    await confirmCreate(sql, made.id, W(70), 9n, "0xv");
+    await joinTournament(sql, made.id, W(71), "A", { now: t0, chainVerified: true });
+    await joinTournament(sql, made.id, W(72), "B", { now: t0, chainVerified: true });
+    const signed: string[] = [];
+    const state = { status: 1, vetoed: false, claimableAt: 0, boundOurs: true, boundRetired: false };
+    const hooks = {
+      entrants: async () => [W(71), W(72)],
+      sign: async (_r: { chainTid: string }, winners: string[]) => { signed.push(winners[0]!); return "0xsig"; },
+      chainState: async () => ({ ...state }),
+    };
+    await tick(sql, made.id, { ...hooks, now: t0 + 11 * MIN, rand: () => 0.3 });
+    await tick(sql, made.id, { ...hooks, now: t0 + 17 * MIN });
+    assert.equal((await tournamentDetail(sql, made.id, null))!.status, "done");
+    assert.equal(signed.length, 1);
+    // Someone posts the result on chain: the claim time is recorded for the countdown.
+    const opens = Math.floor(Date.now() / 1000) + 6 * 3600;
+    state.status = 2; state.claimableAt = opens;
+    await tick(sql, made.id, { ...hooks, now: t0 + 17 * MIN + 5 });
+    assert.equal((await tournamentDetail(sql, made.id, null))!.claimableAt, new Date(opens * 1000).toISOString());
+    // Owner vetoes during the review window.
+    state.status = 3; state.vetoed = true; state.claimableAt = Math.floor(Date.now() / 1000) + 100;
+    await tick(sql, made.id, { ...hooks, now: t0 + 18 * MIN });
+    let d = (await tournamentDetail(sql, made.id, null))!;
+    assert.equal(d.status, "refund");
+    assert.equal(d.note, "vetoed");
+    // A second tournament whose bound signer is not ours is refunded without a signature.
+    const other = await createTournament(sql, W(80), { name: "Foreign", token: "pol", buyIn: "1", size: 4, startInMinutes: 10 }, { paid, now: t0 });
+    assert.ok(other.ok); if (!other.ok) return;
+    await confirmCreate(sql, other.id, W(80), 10n, "0xw");
+    await joinTournament(sql, other.id, W(81), "A", { now: t0, chainVerified: true });
+    await joinTournament(sql, other.id, W(82), "B", { now: t0, chainVerified: true });
+    const foreign = { status: 1, vetoed: false, claimableAt: 0, boundOurs: false, boundRetired: false };
+    await tick(sql, other.id, { entrants: async () => [W(81), W(82)], sign: async () => "0xno", chainState: async () => ({ ...foreign }), now: t0 + 11 * MIN, rand: () => 0.1 });
+    d = (await tournamentDetail(sql, other.id, null))!;
+    assert.equal(d.status, "refund");
+    assert.equal(d.note, "signer-mismatch");
+    assert.equal(d.resultSig, null);
   });
 
   it("paid: underfilled at start opens refunds; chain read failures postpone the start", async () => {

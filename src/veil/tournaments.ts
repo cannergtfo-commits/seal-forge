@@ -61,6 +61,7 @@ type Row = {
   round1: string | null;
   winners: string | null;
   result_sig: string | null;
+  claimable_at: unknown;
   created_at: unknown;
 };
 
@@ -117,6 +118,8 @@ export type TourneySummary = {
   chainTid: string | null;
   escrow: string | null;
   chainId: number | null;
+  /** Paid, finalized on chain: when winners can claim (ISO). Before that the owner may veto into refunds. */
+  claimableAt: string | null;
 };
 
 export type BracketView = Array<
@@ -185,8 +188,45 @@ function newId(): string {
 
 /* ------------------------------------------------------------------ per-tournament lock */
 
+/**
+ * Critical sections run under two locks: an in-process promise chain (cheap, orders calls within one
+ * server) and a DB lease row (veil_tournament_locks), so several server processes sharing the database
+ * never run the same tournament's start/seed/finish/sign/join concurrently (L-6). State changes inside
+ * are also compare-and-set (`where status = ... returning`), so even a lost lease cannot double-apply.
+ */
+const LEASE_MS = 120_000;
+const HOLDER = randomBytes(6).toString("hex");
+let leaseSeq = 0;
+
+export class TourneyBusy extends Error {
+  constructor() {
+    super("That tournament is busy. Try again in a moment.");
+  }
+}
+
+async function withLease<T>(sql: Sql, id: string, job: () => Promise<T>): Promise<T> {
+  const holder = `${HOLDER}:${(leaseSeq += 1)}`;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const got = await sql<{ holder: string }>`insert into veil_tournament_locks (id, holder, expires_at)
+        values (${id}, ${holder}, ${new Date(Date.now() + LEASE_MS).toISOString()})
+      on conflict (id) do update set holder = excluded.holder, expires_at = excluded.expires_at
+        where veil_tournament_locks.expires_at < now()
+      returning holder`;
+    if (got[0]?.holder === holder) {
+      try {
+        return await job();
+      } finally {
+        await sql`delete from veil_tournament_locks where id = ${id} and holder = ${holder}`.catch(() => undefined);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(50 + attempt * 25, 500)));
+  }
+  throw new TourneyBusy();
+}
+
 const locks = new Map<string, Promise<unknown>>();
-function locked<T>(id: string, job: () => Promise<T>): Promise<T> {
+function locked<T>(sql: Sql, id: string, critical: () => Promise<T>): Promise<T> {
+  const job = () => withLease(sql, id, critical);
   const prev = locks.get(id) ?? Promise.resolve();
   const run = prev.then(job, job);
   const tail = run.then(
@@ -295,13 +335,22 @@ export function chainMatches(
 }
 
 export async function confirmCreate(sql: Sql, id: string, wallet: string, chainTid: bigint, txHash: string, block?: bigint): Promise<{ ok: true } | { ok: false; error: string }> {
-  return locked(id, async () => {
+  return locked(sql, id, async () => {
     const row = await rowOf(sql, id);
     if (!row || row.creator !== lower(wallet)) return { ok: false, error: "That tournament is not yours." };
     if (row.status !== "pending") return row.chain_tid === chainTid.toString() ? { ok: true } : { ok: false, error: "That tournament is already confirmed." };
-    const taken = await sql<{ id: string }>`select id from veil_tournaments where escrow = ${row.escrow} and chain_tid = ${chainTid.toString()}`;
-    if (taken.length) return { ok: false, error: "That on-chain tournament is already linked." };
-    await sql`update veil_tournaments set status = 'open', chain_tid = ${chainTid.toString()}, create_tx = ${lower(txHash)}, create_block = ${block === undefined ? null : block.toString()}, updated_at = now() where id = ${id} and status = 'pending'`;
+    const linked = { ok: false as const, error: "That on-chain tournament is already linked." };
+    const taken = await sql<{ id: string }>`select id from veil_tournaments where chain_id is not distinct from ${row.chain_id} and escrow = ${row.escrow} and chain_tid = ${chainTid.toString()}`;
+    if (taken.length) return linked;
+    try {
+      const done = await sql<{ id: string }>`update veil_tournaments set status = 'open', chain_tid = ${chainTid.toString()}, create_tx = ${lower(txHash)}, create_block = ${block === undefined ? null : block.toString()}, updated_at = now()
+        where id = ${id} and status = 'pending' returning id`;
+      if (!done.length) return { ok: false, error: "That tournament is already confirmed." };
+    } catch (error) {
+      // The unique (chain_id, escrow, chain_tid) index is the final word if another process linked it first.
+      if (String((error as { code?: string }).code ?? "") === "23505" || /unique|duplicate/i.test(String(error))) return linked;
+      throw error;
+    }
     return { ok: true };
   });
 }
@@ -315,7 +364,7 @@ export async function joinTournament(
   name: string,
   opts: { joinTx?: string | null; now?: number; chainVerified?: boolean } = {},
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  return locked(id, async () => {
+  return locked(sql, id, async () => {
     const row = await rowOf(sql, id);
     if (!row) return { ok: false, error: "That tournament is gone." };
     const now = opts.now ?? Date.now();
@@ -326,16 +375,21 @@ export async function joinTournament(
     if (row.token !== "free" && !opts.chainVerified) return { ok: false, error: "Pay the buy-in on chain first." };
     // A verified on-chain join is honored even in the last seconds: the escrow already took the buy-in.
     if (!opts.chainVerified && now >= (ms(row.start_at) ?? 0)) return { ok: false, error: "Sign-ups are closed." };
-    const count = await sql<{ n: number }>`select count(*)::int as n from veil_tournament_players where tournament_id = ${id}`;
-    if ((count[0]?.n ?? 0) >= row.size) return { ok: false, error: "The bracket is full." };
-    await sql`insert into veil_tournament_players (tournament_id, wallet, name, join_tx) values (${id}, ${me}, ${name.slice(0, 40)}, ${opts.joinTx ? lower(opts.joinTx) : null})
-      on conflict do nothing`;
+    // Capacity check and insert in one statement (the lease already serializes processes).
+    const added = await sql<{ wallet: string }>`insert into veil_tournament_players (tournament_id, wallet, name, join_tx)
+        select ${id}, ${me}, ${name.slice(0, 40)}, ${opts.joinTx ? lower(opts.joinTx) : null}
+        where (select count(*) from veil_tournament_players where tournament_id = ${id}) < ${row.size}
+      on conflict do nothing returning wallet`;
+    if (!added.length) {
+      const again = await sql<{ wallet: string }>`select wallet from veil_tournament_players where tournament_id = ${id} and wallet = ${me}`;
+      return again.length ? { ok: true } : { ok: false, error: "The bracket is full." };
+    }
     return { ok: true };
   });
 }
 
 export async function leaveTournament(sql: Sql, id: string, wallet: string, now = Date.now()): Promise<{ ok: true } | { ok: false; error: string }> {
-  return locked(id, async () => {
+  return locked(sql, id, async () => {
     const row = await rowOf(sql, id);
     if (!row) return { ok: false, error: "That tournament is gone." };
     if (row.token !== "free") return { ok: false, error: "Paid entries are held by the escrow. They refund only if the tournament is cancelled or does not fill." };
@@ -347,7 +401,7 @@ export async function leaveTournament(sql: Sql, id: string, wallet: string, now 
 
 /** Free tournaments: the creator cancels before start. Paid ones: the route passes chainCancelled after reading the escrow. */
 export async function cancelTournament(sql: Sql, id: string, wallet: string, opts: { now?: number; chainCancelled?: boolean } = {}): Promise<{ ok: true } | { ok: false; error: string }> {
-  return locked(id, async () => {
+  return locked(sql, id, async () => {
     const row = await rowOf(sql, id);
     if (!row || row.creator !== lower(wallet)) return { ok: false, error: "Only the host can cancel." };
     if (row.status === "pending") {
@@ -367,12 +421,23 @@ export async function cancelTournament(sql: Sql, id: string, wallet: string, opt
 
 /* ------------------------------------------------------------------ lifecycle */
 
+/** What the escrow says about one tournament (read by tournament-chain.ts, cached by the caller). */
+export type ChainView = {
+  status: number; // 1 open, 2 finalized, 3 cancelled (incl. vetoed)
+  vetoed: boolean; // cancelled after a result was posted (owner veto)
+  claimableAt: number; // unix seconds; 0 when not finalized
+  boundOurs: boolean; // signerOf(id) is this server's results key
+  boundRetired: boolean; // signerOf(id) was rotated away: refunds only
+};
+
 export type TickHooks = {
   now?: number;
   /** Paid: every wallet the escrow holds a buy-in for. Throw to postpone the start. */
   entrants?: (row: { chainTid: string; known: string[]; createBlock: string | null }) => Promise<string[]>;
-  /** Paid: EIP-712 result signature over the ordered winners. */
+  /** Paid: EIP-712 result signature over the ordered winners. Only called when chainState says the bound signer is ours. */
   sign?: (row: { chainTid: string }, winners: string[]) => Promise<string | null>;
+  /** Paid: the escrow's view of this tournament (status, veto, bound signer). Required before signing. */
+  chainState?: (row: { chainTid: string }) => Promise<ChainView | null>;
   rand?: () => number;
   names?: (wallets: string[]) => Promise<Map<string, string>>;
 };
@@ -398,7 +463,7 @@ function resultsOf(rows: MatchRow[]): Map<string, Result> {
 
 /** Advance one tournament: start, byes, no-shows, finish, sign. Safe to call on every read. */
 export function tick(sql: Sql, id: string, hooks: TickHooks = {}): Promise<void> {
-  return locked(id, () => tickLocked(sql, id, hooks));
+  return locked(sql, id, () => tickLocked(sql, id, hooks));
 }
 
 async function tickLocked(sql: Sql, id: string, hooks: TickHooks): Promise<void> {
@@ -413,6 +478,12 @@ async function tickLocked(sql: Sql, id: string, hooks: TickHooks): Promise<void>
       await sql`update veil_tournaments set status = 'cancelled', note = 'not-created', updated_at = now() where id = ${id} and status = 'pending'`;
     }
     return;
+  }
+
+  let view: ChainView | null = null;
+  if (paid && row.chain_tid && hooks.chainState && (row.status === "open" || row.status === "running" || row.status === "done")) {
+    view = await hooks.chainState({ chainTid: row.chain_tid }).catch(() => null);
+    if (view && (await reconcile(sql, row, view, now))) return;
   }
 
   if (row.status === "open" && now >= startAt) {
@@ -435,19 +506,21 @@ async function tickLocked(sql: Sql, id: string, hooks: TickHooks): Promise<void>
       wallets = [...new Set([...wallets, ...onChain])].filter((w) => chainSet.has(w));
     }
     if (wallets.length < row.min_players) {
-      await sql`update veil_tournaments set status = ${paid ? "refund" : "cancelled"}, note = 'underfilled', updated_at = now() where id = ${id}`;
+      await sql`update veil_tournaments set status = ${paid ? "refund" : "cancelled"}, note = 'underfilled', updated_at = now() where id = ${id} and status = 'open'`;
       return;
     }
     const seed = hooks.rand ? Math.floor(hooks.rand() * 2 ** 32) : randomInt(0, 2 ** 32 - 1);
     const pairs = drawBracket(wallets.sort(), row.size, rng(seed));
-    await sql`update veil_tournaments set status = 'running', seed = ${String(seed)}, round1 = ${JSON.stringify(pairs)}, updated_at = now() where id = ${id} and status = 'open'`;
+    const seeded = await sql<{ id: string }>`update veil_tournaments set status = 'running', seed = ${String(seed)}, round1 = ${JSON.stringify(pairs)}, updated_at = now()
+      where id = ${id} and status = 'open' returning id`;
+    if (!seeded.length) return; // another process moved it first: re-read on the next tick
     row.status = "running";
     row.round1 = JSON.stringify(pairs);
   }
 
   if (row.status === "running") {
     if (now >= startAt + row.play_hours * 3_600_000) {
-      await sql`update veil_tournaments set status = ${paid ? "refund" : "cancelled"}, note = 'expired', updated_at = now() where id = ${id}`;
+      await sql`update veil_tournaments set status = ${paid ? "refund" : "cancelled"}, note = 'expired', updated_at = now() where id = ${id} and status = 'running'`;
       return;
     }
     const round1 = json<Array<[Slot, Slot]>>(row.round1, []);
@@ -479,28 +552,64 @@ async function tickLocked(sql: Sql, id: string, hooks: TickHooks): Promise<void>
       const champion = championOf(bracket);
       if (champion) {
         const places = placements(bracket, round1).slice(0, json<number[]>(row.split, [10_000]).length);
-        await sql`update veil_tournaments set status = 'done', winners = ${JSON.stringify(places)}, updated_at = now() where id = ${id} and status = 'running'`;
+        const finished = await sql<{ winners: string }>`update veil_tournaments set status = 'done', winners = ${JSON.stringify(places)}, updated_at = now()
+          where id = ${id} and status = 'running' returning winners`;
+        if (!finished.length) return; // already finished elsewhere: never re-derive winners
         row.status = "done";
-        row.winners = JSON.stringify(places);
+        row.winners = finished[0]!.winners;
         break;
       }
       if (!changed) break;
     }
   }
 
-  // Re-derived on every tick (local, deterministic): if the results signer key was rotated, unposted
-  // results are re-signed with the new key, since the escrow only accepts the current signer.
-  if (row.status === "done" && paid && row.chain_tid && hooks.sign) {
+  // Sign once, and only while the escrow still binds this tournament to OUR results key (M-2): after a
+  // rotation the tournament belongs to nobody and refunds; a new key must never be able to post it.
+  if (row.status === "done" && paid && row.chain_tid && hooks.sign && !row.result_sig && view && view.status === 1 && view.boundOurs && !view.boundRetired) {
     const winners = json<string[]>(row.winners, []);
     const sig = await hooks.sign({ chainTid: row.chain_tid }, winners).catch(() => null);
-    if (sig && sig !== row.result_sig) await sql`update veil_tournaments set result_sig = ${sig}, updated_at = now() where id = ${id}`;
+    if (sig) await sql`update veil_tournaments set result_sig = ${sig}, updated_at = now() where id = ${id} and status = 'done' and result_sig is null`;
   }
+}
+
+/**
+ * Paid tournaments follow the escrow: a cancel, an owner veto or a retired bound signer all mean refunds,
+ * and a posted result records when claims open. Returns true when the tournament left the live states.
+ */
+async function reconcile(sql: Sql, row: Row, view: ChainView, now: number): Promise<boolean> {
+  const id = row.id;
+  const windowEnd = (ms(row.start_at) ?? 0) + row.play_hours * 3_600_000;
+  if (view.status === 3) {
+    const note = view.vetoed ? "vetoed" : row.note === "underfilled" || row.note === "expired" ? row.note : "cancelled";
+    await sql`update veil_tournaments set status = 'refund', note = ${note}, updated_at = now() where id = ${id} and status in ('open','running','done')`;
+    return true;
+  }
+  if (view.status === 1 && view.boundRetired) {
+    await sql`update veil_tournaments set status = 'refund', note = 'signer-retired', updated_at = now() where id = ${id} and status in ('open','running','done')`;
+    return true;
+  }
+  if (view.status === 1 && !view.boundOurs) {
+    // Bound to a key this server does not hold: it can never sign, so the escrow refunds after the window.
+    await sql`update veil_tournaments set status = 'refund', note = 'signer-mismatch', updated_at = now() where id = ${id} and status in ('open','running','done')`;
+    return true;
+  }
+  if (view.status === 1 && row.status === "done" && now >= windowEnd) {
+    // Nobody posted the signed result inside the play window: the escrow refunds everyone.
+    await sql`update veil_tournaments set status = 'refund', note = 'expired', updated_at = now() where id = ${id} and status = 'done'`;
+    return true;
+  }
+  if (view.status === 2 && view.claimableAt > 0) {
+    const at = new Date(view.claimableAt * 1000).toISOString();
+    if (iso(row.claimable_at) !== at) await sql`update veil_tournaments set claimable_at = ${at}, updated_at = now() where id = ${id}`;
+    row.claimable_at = at;
+  }
+  return false;
 }
 
 /* ------------------------------------------------------------------ matches */
 
 export async function seatForMatch(sql: Sql, id: string, wallet: string, now = Date.now()): Promise<{ ok: true; code: string; round: number; slot: number } | { ok: false; error: string }> {
-  return locked(id, async () => {
+  return locked(sql, id, async () => {
     const row = await rowOf(sql, id);
     if (!row || row.status !== "running") return { ok: false, error: "This tournament is not running." };
     const me = lower(wallet);
@@ -568,6 +677,7 @@ function summarize(row: Row, joined: number, names: Map<string, string>): Tourne
     chainTid: row.chain_tid,
     escrow: row.escrow,
     chainId: row.chain_id,
+    claimableAt: iso(row.claimable_at),
   };
 }
 
@@ -665,7 +775,9 @@ export async function tournamentDetail(sql: Sql, id: string, viewer: string | nu
 
 /** Ids worth ticking on a list read. */
 export async function activeIds(sql: Sql): Promise<string[]> {
-  const rows = await sql<{ id: string }>`select id from veil_tournaments where status in ('pending','open','running') or (status = 'done' and result_sig is null and token <> 'free')`;
+  // Paid results stay watched until claims open: inside the review window the owner may still veto.
+  const rows = await sql<{ id: string }>`select id from veil_tournaments where status in ('pending','open','running')
+    or (status = 'done' and token <> 'free' and (result_sig is null or claimable_at is null or claimable_at > now()))`;
   return rows.map((r) => r.id);
 }
 

@@ -169,8 +169,9 @@ export function validateDraft(input: DraftInput, rand: () => number = Math.rando
   if (token !== "free" && buyIn === 0n && guaranteed === 0n && !anyCards) {
     return { ok: false, error: "A paid tournament needs a buy-in, a prize pool or card prizes. Pick Free for a just-for-glory bracket." };
   }
-  if (token !== "free" && !buyInsToPool && buyIn > 0n && guaranteed === 0n && cardPrizes.length === 0) {
-    return { ok: false, error: "If buy-ins go to you, set a prize pool or card prizes for the winners." };
+  if (token !== "free" && !buyInsToPool && buyIn > 0n && guaranteed < hostPrizeFloor(buyIn, minPlayers)) {
+    // Same rule as the escrow (L-2): at the smallest field the host cannot come out ahead.
+    return { ok: false, error: `If buy-ins go to you, the prize pool must be at least ${minPlayers} buy-ins (what the smallest field pays in).` };
   }
 
   const startInMinutes = int(input.startInMinutes, 60);
@@ -182,6 +183,14 @@ export function validateDraft(input: DraftInput, rand: () => number = Math.rando
     ok: true,
     draft: { name, token, buyIn, guaranteed, buyInsToPool: token === "free" ? true : buyInsToPool, sizeMode, size, split, minPlayers, cardPrizes, joinerBonus, startInMinutes, playHours },
   };
+}
+
+/**
+ * Host-take mode (buy-ins go to the host): the guaranteed prize must be at least buyIn * minPlayers.
+ * Mirrors TournamentEscrow._checkConfig, so the server never builds a draft the escrow would reject.
+ */
+export function hostPrizeFloor(buyIn: bigint, minPlayers: number): bigint {
+  return buyIn * BigInt(minPlayers);
 }
 
 /** The pool a tournament will pay (wei), given how many joined. Fee is 0 unless the escrow sets one. */
