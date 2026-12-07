@@ -17,6 +17,7 @@ import { Route as ApiVeilforgeProfileRouteImport } from './routes/api/veilforge/
 import { Route as ApiVeilforgeQueueRouteImport } from './routes/api/veilforge/queue'
 import { Route as ApiVeilforgeRewardRouteImport } from './routes/api/veilforge/reward'
 import { Route as ApiVeilforgeStatusRouteImport } from './routes/api/veilforge/status'
+import { Route as ApiVeilforgeTournamentRouteImport } from './routes/api/veilforge/tournament'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -58,6 +59,11 @@ const ApiVeilforgeStatusRoute = ApiVeilforgeStatusRouteImport.update({
   path: '/api/veilforge/status',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiVeilforgeTournamentRoute = ApiVeilforgeTournamentRouteImport.update({
+  id: '/api/veilforge/tournament',
+  path: '/api/veilforge/tournament',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -68,6 +74,7 @@ export interface FileRoutesByFullPath {
   '/api/veilforge/queue': typeof ApiVeilforgeQueueRoute
   '/api/veilforge/reward': typeof ApiVeilforgeRewardRoute
   '/api/veilforge/status': typeof ApiVeilforgeStatusRoute
+  '/api/veilforge/tournament': typeof ApiVeilforgeTournamentRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -78,6 +85,7 @@ export interface FileRoutesByTo {
   '/api/veilforge/queue': typeof ApiVeilforgeQueueRoute
   '/api/veilforge/reward': typeof ApiVeilforgeRewardRoute
   '/api/veilforge/status': typeof ApiVeilforgeStatusRoute
+  '/api/veilforge/tournament': typeof ApiVeilforgeTournamentRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -89,6 +97,7 @@ export interface FileRoutesById {
   '/api/veilforge/queue': typeof ApiVeilforgeQueueRoute
   '/api/veilforge/reward': typeof ApiVeilforgeRewardRoute
   '/api/veilforge/status': typeof ApiVeilforgeStatusRoute
+  '/api/veilforge/tournament': typeof ApiVeilforgeTournamentRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -101,6 +110,7 @@ export interface FileRouteTypes {
     | '/api/veilforge/queue'
     | '/api/veilforge/reward'
     | '/api/veilforge/status'
+    | '/api/veilforge/tournament'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -111,6 +121,7 @@ export interface FileRouteTypes {
     | '/api/veilforge/queue'
     | '/api/veilforge/reward'
     | '/api/veilforge/status'
+    | '/api/veilforge/tournament'
   id:
     | '__root__'
     | '/'
@@ -121,6 +132,7 @@ export interface FileRouteTypes {
     | '/api/veilforge/queue'
     | '/api/veilforge/reward'
     | '/api/veilforge/status'
+    | '/api/veilforge/tournament'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -132,6 +144,7 @@ export interface RootRouteChildren {
   ApiVeilforgeQueueRoute: typeof ApiVeilforgeQueueRoute
   ApiVeilforgeRewardRoute: typeof ApiVeilforgeRewardRoute
   ApiVeilforgeStatusRoute: typeof ApiVeilforgeStatusRoute
+  ApiVeilforgeTournamentRoute: typeof ApiVeilforgeTournamentRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -192,6 +205,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiVeilforgeStatusRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/veilforge/tournament': {
+      id: '/api/veilforge/tournament'
+      path: '/api/veilforge/tournament'
+      fullPath: '/api/veilforge/tournament'
+      preLoaderRoute: typeof ApiVeilforgeTournamentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -204,6 +224,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiVeilforgeQueueRoute: ApiVeilforgeQueueRoute,
   ApiVeilforgeRewardRoute: ApiVeilforgeRewardRoute,
   ApiVeilforgeStatusRoute: ApiVeilforgeStatusRoute,
+  ApiVeilforgeTournamentRoute: ApiVeilforgeTournamentRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -26,12 +26,16 @@ import {
   type Act,
 } from "@/veil/rooms";
 import { ownsStage } from "@/veil/stages";
+import { tourneyTable } from "@/veil/rooms";
+import { noteTourneyScores, tourneySeat } from "@/veil/tournament-server";
 
 const factions = new Set<Faction>(["elf", "human", "goblin", "robot", "demon"]);
 
 async function finish(id: string) {
   const scored = [...drainScores(), ...scoreboard(id)];
   if (scored.length) {
+    // Tournament tables advance their bracket; idempotent, so deferred re-scores are harmless.
+    await noteTourneyScores(scored).catch((error) => console.error("[tourney] could not record a table result", error));
     try {
       const failed = await applyXp(scored);
       if (failed.length) deferScores(failed);
@@ -138,6 +142,7 @@ export const Route = createFileRoute("/api/veilforge/queue")({
           action?: Act;
           stage?: unknown;
           epoch?: number;
+          tournament?: string;
         };
         const id = body.id ?? "";
         if (!id || id.length > 40) return Response.json({ error: "Missing player." }, { status: 400 });
@@ -146,6 +151,21 @@ export const Route = createFileRoute("/api/veilforge/queue")({
           await finish(id);
           return Response.json({ ok: true });
         }
+        if (body.op === "tourney") {
+          const read = await readSeat(body);
+          if ("error" in read && "status" in read) return Response.json({ error: read.error }, { status: read.status });
+          const { auth, ...seat } = read;
+          if (!seat.address) return Response.json({ error: "Sign in to play your tournament match." }, { status: 401 });
+          const spot = await tourneySeat(String(body.tournament ?? ""), seat.address);
+          if (!spot.ok) return Response.json({ error: spot.error }, { status: 400 });
+          const found = tourneyTable(spot.code, { id, ...seat });
+          if (found.roomId) await spot.noteRoom(found.roomId);
+          await finish(id);
+          if (found.error) return Response.json({ error: found.error }, { status: 400 });
+          const { roomId: _room, ...reply } = found;
+          return Response.json({ ...reply, code: null, eligible: seat.eligible, deck: seat.deckNote, auth });
+        }
+        if (body.op === "enter" && (body.code ?? "").trim().startsWith("#")) return Response.json({ error: "That table is gone." }, { status: 400 });
         if (body.op === "join" || body.op === "host" || body.op === "enter") {
           const read = await readSeat(body);
           if ("error" in read && "status" in read) return Response.json({ error: read.error }, { status: read.status });
