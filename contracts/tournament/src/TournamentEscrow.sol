@@ -141,6 +141,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     event ResultsSignerChanged(address indexed previous, address indexed next);
     event CreationPaused(bool paused);
     event ResultVetoed(uint256 indexed id);
+    event FeeSettled(uint256 indexed id, address indexed token, uint256 fee);
 
     error BadConfig();
     error BadToken();
@@ -201,7 +202,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     /// @notice Veto a finalized result while it is still under review. The tournament becomes
     ///         Cancelled: every entrant refunds 100% and the creator reclaims the pool and cards.
     ///         No fee is taken. This can never send funds to the owner.
-    function vetoResult(uint256 id) external onlyOwner nonReentrant {
+    function vetoResult(uint256 id) external nonReentrant onlyOwner {
         Tournament storage t = _t[id];
         if (t.status != Status.Finalized || block.timestamp >= claimableAt[id]) revert NotOpen();
         t.status = Status.Cancelled;
@@ -393,7 +394,9 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
         if (feeSettled[id]) return;
         feeSettled[id] = true;
         uint256 fee = feeOf[id];
-        if (fee > 0) feesAccrued[_t[id].token] += fee;
+        address token = _t[id].token;
+        emit FeeSettled(id, token, fee);
+        if (fee > 0) feesAccrued[token] += fee;
     }
 
     function _claim(uint256 id) internal {
