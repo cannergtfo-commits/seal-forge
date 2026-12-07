@@ -255,7 +255,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     /* ------------------------------------------------------------------ cancel */
 
     /// @notice The creator may cancel before the start time. Entrants then refund themselves.
-    function cancel(uint256 id) external {
+    function cancel(uint256 id) external nonReentrant {
         Tournament storage t = _t[id];
         if (t.status != Status.Open) revert NotOpen();
         if (msg.sender != t.creator) revert NotCreator();
@@ -265,7 +265,7 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
     }
 
     /// @notice The results signer may cancel an unfinalized tournament at any time (refunds everyone).
-    function cancelWithSignature(uint256 id, bytes calldata signature) external {
+    function cancelWithSignature(uint256 id, bytes calldata signature) external nonReentrant {
         Tournament storage t = _t[id];
         if (t.status != Status.Open) revert NotOpen();
         bytes32 digest = _hashTypedDataV4(keccak256(abi.encode(CANCEL_TYPEHASH, id)));

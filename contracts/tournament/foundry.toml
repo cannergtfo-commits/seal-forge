@@ -19,5 +19,10 @@ deny = "warnings"
 [fuzz]
 runs = 512
 
+[invariant]
+runs = 256
+depth = 150
+fail_on_revert = true
+
 [lint]
 lint_on_build = false
