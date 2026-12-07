@@ -91,6 +91,17 @@ export const Route = createFileRoute("/api/veilforge/tournament")({
             return Response.json({ error: "That tournament is gone." }, { status: 404 });
           return detailReply(id, me?.wallet ?? null);
         }
+        // Public lookup by on-chain id, used by the independent watcher (scripts/tourney-watcher.mjs).
+        const byChain = url.searchParams.get("chainTid");
+        if (byChain) {
+          if (!/^\d{1,20}$/.test(byChain)) return Response.json({ error: "That tournament is gone." }, { status: 404 });
+          const escrow = (url.searchParams.get("escrow") ?? "").toLowerCase();
+          if (escrow && !/^0x[0-9a-f]{40}$/.test(escrow)) return Response.json({ error: "That tournament is gone." }, { status: 404 });
+          const sqlc = await getSql();
+          const found = await sqlc<{ id: string }>`select id from veil_tournaments where chain_tid = ${byChain} and (${escrow} = '' or escrow = ${escrow}) order by start_at desc limit 1`;
+          if (!found[0]) return Response.json({ error: "That tournament is gone." }, { status: 404 });
+          return detailReply(found[0].id, null);
+        }
         const sql = await getSql();
         const open = await listTournaments(sql);
         const mine = me ? await listTournaments(sql, { wallet: me.wallet }) : [];

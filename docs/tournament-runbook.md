@@ -36,7 +36,7 @@ Rotate when the results key is lost or may be leaked, or on a schedule.
    - Every tournament bound to the old signer that is not yet finalized becomes refundable (`isRefundable`), and joins stop. The server shows it as `refund` with the note `signer-retired`. Its old signed result can no longer be posted.
    - Tournaments already finalized by the old signer are unaffected and can still be claimed (and vetoed inside their window).
    - New tournaments bind to the new signer at creation.
-4. Restart the server with the new key. Until the server key equals `resultsSigner()`, the server advertises no paid tournaments (`GET …?config=1` returns `paid:false`) and refuses new paid creates; refunds and claims keep working. This check is cached for 60 seconds and re-read on every create.
+4. Restart the server with the new key (and restart the independent watcher only if its escrow changed; a signer rotation needs no watcher change). Until the server key equals `resultsSigner()`, the server advertises no paid tournaments (`GET …?config=1` returns `paid:false`) and refuses new paid creates; refunds and claims keep working. This check is cached for 60 seconds and re-read on every create.
 5. Players with in-flight tournaments press "Refund"; hosts press "Reclaim".
 
 Order of operations for a planned rotation: put the new key on the server first (paid sign-ups pause by themselves once the Safe rotates), then run `setResultsSigner`. For a suspected leak, call `vetoResult` on any suspicious pending result first, then rotate.
@@ -47,14 +47,47 @@ The server runs a Finalized-event monitor (`src/veil/tournament-monitor.ts`) on 
 
 - logs `[tourney-monitor] ALERT …` (`mismatch`, or a result for a tournament the server has no record of) and `[tourney-monitor] note …` (vetoes, rotations) to stdout,
 - stores them in `veil_tournament_alerts` (unique per escrow, tournament, kind and tx, so they are not repeated),
-- POSTs `{text, content}` to `TOURNEY_ALERT_WEBHOOK` (https only; Slack and Discord compatible) when set,
-- keeps a cursor in `veil_tournament_monitor` (start block: `TOURNEY_FROM_BLOCK`).
+- POSTs `{text, content}` to `TOURNEY_ALERT_WEBHOOK` (https only; Slack and Discord compatible) when set. Delivery is durable: an HTTP error or a network failure is retried with exponential backoff (30 s, 1 min, 2 min … capped at 1 h, tracked in `veil_tournament_alerts.webhook_attempts / next_attempt_at / last_error`) until it succeeds, across restarts. Alerts older than 7 days are not re-sent,
+- keeps a cursor in `veil_tournament_monitor` (start block: `TOURNEY_FROM_BLOCK`). Scans stop `TOURNEY_MONITOR_CONFIRMATIONS` blocks behind the head (default 20, about 40 s on Polygon) so a short reorg cannot hand the monitor an event that later disappears.
 
 Settings: `TOURNEY_MONITOR=off` disables it, `TOURNEY_SCHEDULER=off` disables the background scheduler (sweeps and the monitor).
 
-**Limit:** the monitor lives inside the server it watches. A stolen server also holds the signer key, and could stop the monitor. Run a second, independent watcher before real money flows: any small script or hosted log alert that reads `Finalized` events from a different RPC and compares them with `GET /api/veilforge/tournament?id=…`, and that pages a human who can reach the Safe. The 6 hour window is sized for that.
+**Limit:** the monitor lives inside the server it watches. A stolen server also holds the signer key, and could stop the monitor. Run the independent watcher below on a different machine before real money flows.
 
 Alert response: follow the Veto policy. Healthy checks: `mismatch` should never appear in normal operation.
+
+## Independent watcher (`scripts/tourney-watcher.mjs`)
+
+A dependency-free Node 20 script that shares nothing with the game server except its public API. Run it on **another machine** (a small VPS, a home box, or a CI cron), not on the droplet.
+
+It reads `Finalized`, `ResultVetoed` and `ResultsSignerChanged` from the escrow over a public RPC (`eth_getLogs`, nothing signed, no keys), compares every `Finalized` result with `GET <game>/api/veilforge/tournament?chainTid=<id>&escrow=<addr>` (winners and the presence of a signed result), and posts an alert to a webhook. Alerts are kept in the state file and retried with backoff until delivered. If it cannot reach the RPC or the API it raises an `unverifiable` alert (at most one an hour) and does **not** advance its cursor, so nothing is skipped.
+
+```bash
+WATCH_RPC=https://polygon-bor-rpc.publicnode.com \   # a different provider than the game server's RPC
+WATCH_ESCROW=0x<escrow> WATCH_API=https://play.blazarforce.net WATCH_WEBHOOK=https://hooks.slack.com/services/... \  # Slack/Discord/any https endpoint taking {text, content}
+WATCH_STATE=/var/lib/tourney-watcher/state.json node scripts/tourney-watcher.mjs
+```
+
+- Cron (every 2 minutes): `*/2 * * * * cd /opt/seal-forge && env $(cat /etc/tourney-watcher.env | xargs) node scripts/tourney-watcher.mjs >> /var/log/tourney-watcher.log 2>&1` — or run `--loop 60` under systemd. Only `scripts/tourney-watcher.mjs` is needed on that machine (copy the single file).
+- Exit codes: `0` ok, `2` an ALERT was raised (`mismatch` or `unknown`: a result nobody on the server signed), `3` it could not verify, `1` bad configuration. Cron mails on non-zero output.
+- Optional: `WATCH_CONFIRMATIONS` (default 20), `WATCH_LOOKBACK` (blocks on first run, default 20000), `WATCH_FROM_BLOCK`, `WATCH_CHUNK`, `--dry-run`.
+- It is only as independent as its hosting: use a separate account and machine, a webhook that pages a person who can reach the Safe, and a dead-man's switch on the cron (for example a healthchecks.io ping after a successful run) so silence is itself an alert.
+
+## Rate limits and the proxy (R2-L2)
+
+The limiter keys on the **socket peer**, never on client-supplied headers. A proxy header is trusted only when both settings exist and the connection really comes from that proxy:
+
+- `TRUSTED_PROXY_HEADER` — the one header the proxy overwrites: `x-real-ip` (Caddy or nginx), `cf-connecting-ip` (Cloudflare), or `x-forwarded-for` (the **last** hop is used, the one the proxy appended; never the first).
+- `TRUSTED_PROXY_IPS` — comma list of proxy addresses allowed to set it. Default: loopback (`127.0.0.1`, `::1`), i.e. a proxy on the same host.
+- IPv6 clients are bucketed by `/64`; when the key table is full the oldest keys are evicted, so a flood of keys cannot reset everyone's counters.
+
+Droplet (from `deploy/`): Caddy reverse-proxies `play.blazarforce.net` to `127.0.0.1:8080`. The repo templates now set `header_up X-Real-IP {remote_host}` in the Caddyfile (replaces any client value), `HOST=127.0.0.1` so the node port listens on loopback only, and `TRUSTED_PROXY_HEADER=x-real-ip` in `seal-forge.service`. To apply on the live droplet (this is a manual step; nothing was changed there): re-run `deploy/host.sh` (it reinstalls the service file) and `sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy`, then check:
+
+1. `ss -ltnp | grep 8080` shows `127.0.0.1:8080`, not `0.0.0.0` or `*`.
+2. From another machine `curl -m 3 http://<droplet-ip>:8080/api/veilforge/health` fails (also keep the DigitalOcean firewall at TCP 22/80/443 only).
+3. `curl -s -H 'X-Real-IP: 1.2.3.4' https://play.blazarforce.net/api/veilforge/tournament?config=1` still limits you by your own address (Caddy overwrote the header).
+
+If the node port ever has to be reachable (another host, a container), set `TRUSTED_PROXY_IPS` to the proxy's address and firewall the port to it. Behind Cloudflare in front of Caddy, make Caddy trust Cloudflare's ranges (`trusted_proxies cloudflare`) and set `header_up X-Real-IP {http.request.header.CF-Connecting-IP}`; the server still reads only `x-real-ip` from Caddy. Note: `src/routes/api/veilforge/free-mint.ts` (existing code, not changed here) still reads `x-forwarded-for` itself; Caddy overwrites it, so it is only spoofable if the node port is exposed, which the loopback bind prevents.
 
 ## Moving the Safe to 2-of-3 (or 3-of-5) with hardware keys
 
@@ -73,7 +106,7 @@ The Safe is 2-of-2 today. Both owners must be reachable inside the review window
 ## Other settings
 
 - **Seat tokens (L-4):** the ranked queue issues HMAC seat ids bound to the signed-in wallet. Secret: `SEAT_SECRET` (at least 32 chars), or a random secret stored in the database (`veil_server_secrets`, name `seat-hmac`) so all processes share it. Rotating it invalidates open seats; players re-seat automatically.
-- **Rate limits (L-5):** tournament GET 120/min per IP, POST 60/min per IP and 30/min per wallet, seat issue 30/min per IP. Limits are per process; put an edge limit in front (Cloudflare) for multi-process hosting. The client IP comes from `cf-connecting-ip`, then `x-real-ip`, then the first `x-forwarded-for` hop; only trust those headers behind a proxy that sets them.
+- **Rate limits (L-5):** tournament GET 120/min per IP, POST 60/min per IP and 30/min per wallet, seat issue 30/min per IP. Limits are per process; put an edge limit in front (Cloudflare) for multi-process hosting. How the client address is determined: see "Rate limits and the proxy" above.
 - **Chain reads:** public GETs never trigger fresh RPC calls; the scheduler reads chain state and caches it (bound-signer state 8 s, config 60 s).
 - **Host prize floor (L-2):** with "buy-ins go to the host" the guaranteed prize must be at least `buyIn × minPlayers` (enforced on chain and in the server; the UI warns).
 - **Entrant reads (M-3):** the server reads entrants and seeds paid brackets from a settled block (`finalized` tag, or head − 128), and refuses to seed if the scan is incomplete.

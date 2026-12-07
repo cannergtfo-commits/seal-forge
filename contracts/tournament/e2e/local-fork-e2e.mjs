@@ -3,7 +3,8 @@
 //   RPC=http://127.0.0.1:8545 API=http://127.0.0.1:8090 ESCROW=0x.. DIR=/scratch \
 //   node --experimental-strip-types contracts/tournament/e2e/local-fork-e2e.mjs setup|play|finalize|veto|rotate|warp|claim
 // keys.json = { signer, signer2, players: [6 keys] }; signer is the server's results signer on this fork only.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createPublicClient, createWalletClient, defineChain, erc20Abi, getAddress, http, parseEther } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { TOURNEY_ABI } from "../../../src/veil/tournament-abi.ts";
@@ -265,6 +266,16 @@ async function veto() {
   while (Date.now() < end && !logText().includes(`[tourney-monitor] ALERT`)) await sleep(3000);
   const line = logText().split("\n").find((l) => l.includes("[tourney-monitor] ALERT") && l.includes(`#${tn.chainTid}`)) ?? logText().split("\n").find((l) => l.includes("[tourney-monitor] ALERT"));
   check(Boolean(line), `monitor raised: ${line?.slice(0, 220)}`);
+  log("  independent watcher (scripts/tourney-watcher.mjs, RPC + public API only) must also flag it");
+  const watch = () =>
+    spawnSync("node", ["scripts/tourney-watcher.mjs", "--allow-local"], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, WATCH_RPC: RPC, WATCH_API: API, WATCH_ESCROW: ESCROW, WATCH_STATE: `${DIR}/watcher.state.json`, WATCH_CONFIRMATIONS: "2", WATCH_FROM_BLOCK: readFileSync(`${DIR}/from-block.txt`, "utf8").trim(), WATCH_CHUNK: "5000" },
+    });
+  rmSync(`${DIR}/watcher.state.json`, { force: true });
+  let w = watch();
+  for (let i = 0; i < 20 && w.status !== 2; i++) { await sleep(3000); w = watch(); }
+  check(w.status === 2 && /independent watcher.*mismatch/.test(w.stderr + w.stdout), `watcher exited 2 and reported the mismatch (exit ${w.status})`);
   await reverts(getAccount(fake[0]), { address: ESCROW, abi: TOURNEY_ABI, functionName: "claim", args: [tid] }, "ResultPending");
   log("  owner Safe vetoes inside the window (impersonated on the fork)");
   await asImpersonated(SAFE, { address: ESCROW, abi: ownerAbi, functionName: "vetoResult", args: [tid] });
