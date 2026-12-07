@@ -25,13 +25,21 @@ import {
   seatBot,
   type Act,
 } from "@/veil/rooms";
+import { getSql } from "@/lib/db";
+import { requestIp } from "@/veil/client-ip";
+import { RateLimiter, tooMany } from "@/veil/rate-limit";
+import { serverSeatTokens } from "@/veil/seat-token";
 import { ownsStage } from "@/veil/stages";
+import { tourneyTable } from "@/veil/rooms";
+import { noteTourneyScores, tourneySeat } from "@/veil/tournament-server";
 
 const factions = new Set<Faction>(["elf", "human", "goblin", "robot", "demon"]);
 
 async function finish(id: string) {
   const scored = [...drainScores(), ...scoreboard(id)];
   if (scored.length) {
+    // Tournament tables advance their bracket; idempotent, so deferred re-scores are harmless.
+    await noteTourneyScores(scored).catch((error) => console.error("[tourney] could not record a table result", error));
     try {
       const failed = await applyXp(scored);
       if (failed.length) deferScores(failed);
@@ -69,6 +77,29 @@ async function sessionWallet(token: unknown): Promise<{ address: string; mmr: nu
   const profile = await profileByToken(token).catch(() => null);
   return profile && isAddress(profile.address) ? { address: getAddress(profile.address), mmr: profile.mmr } : { address: "", mmr: MMR_START };
 }
+
+/** Session wallet for seat checks, cached briefly (polls run every second). "" = no valid session. */
+const sessionCache = new Map<string, { at: number; address: string }>();
+async function seatWallet(token: unknown): Promise<string> {
+  if (typeof token !== "string" || !token || token === "device") return "";
+  const hit = sessionCache.get(token);
+  if (hit && Date.now() - hit.at < 30_000) return hit.address;
+  const { address } = await sessionWallet(token);
+  if (sessionCache.size > 20_000) sessionCache.clear();
+  sessionCache.set(token, { at: Date.now(), address: address.toLowerCase() });
+  return address.toLowerCase();
+}
+
+/** L-4: the id must be one this server issued to the caller's session wallet ("" for guests). */
+async function seatOk(id: string, token: unknown): Promise<boolean> {
+  const tokens = await serverSeatTokens(getSql);
+  return tokens.check(id, await seatWallet(token));
+}
+
+const badSeat = () => Response.json({ error: "Your seat expired or belongs to another session. Press again to get a new seat.", seat: "invalid" }, { status: 401 });
+
+const seatLimiter = new RateLimiter();
+const SEAT_LIMIT = { max: 30, windowMs: 60_000 };
 
 async function readSeat(body: { name?: string; faction?: string; address?: string; token?: string; deck?: unknown; stage?: unknown }): Promise<
   | { error: string; status: number }
@@ -119,6 +150,8 @@ export const Route = createFileRoute("/api/veilforge/queue")({
         const url = new URL(request.url);
         if (url.searchParams.get("list") === "1") return Response.json({ lobbies: listLobbies() });
         const id = url.searchParams.get("id") ?? "";
+        const session = request.headers.get("x-seal-session") ?? url.searchParams.get("token") ?? "";
+        if (!(await seatOk(id, session))) return Response.json({ status: "missing", waitMs: 0, view: null, seat: "invalid" });
         const found = pollQueue(id);
         await finish(id);
         const claim = await signedClaim(id);
@@ -138,14 +171,38 @@ export const Route = createFileRoute("/api/veilforge/queue")({
           action?: Act;
           stage?: unknown;
           epoch?: number;
+          tournament?: string;
         };
+        if (body.op === "seat") {
+          // Seat ids are minted here and bound to the caller's session wallet (L-4).
+          const key = `seat:${await requestIp(request)}`;
+          if (!seatLimiter.take(key, SEAT_LIMIT)) return tooMany(seatLimiter.retryAfter(key, SEAT_LIMIT));
+          const tokens = await serverSeatTokens(getSql);
+          return Response.json({ id: tokens.issue(await seatWallet(body.token)) });
+        }
         const id = body.id ?? "";
         if (!id || id.length > 40) return Response.json({ error: "Missing player." }, { status: 400 });
+        if (!(await seatOk(id, body.token))) return badSeat();
         if (body.op === "leave") {
           leaveSeat(id, body.epoch);
           await finish(id);
           return Response.json({ ok: true });
         }
+        if (body.op === "tourney") {
+          const read = await readSeat(body);
+          if ("error" in read && "status" in read) return Response.json({ error: read.error }, { status: read.status });
+          const { auth, ...seat } = read;
+          if (!seat.address) return Response.json({ error: "Sign in to play your tournament match." }, { status: 401 });
+          const spot = await tourneySeat(String(body.tournament ?? ""), seat.address);
+          if (!spot.ok) return Response.json({ error: spot.error }, { status: 400 });
+          const found = tourneyTable(spot.code, { id, ...seat });
+          if (found.roomId) await spot.noteRoom(found.roomId);
+          await finish(id);
+          if (found.error) return Response.json({ error: found.error }, { status: 400 });
+          const { roomId: _room, ...reply } = found;
+          return Response.json({ ...reply, code: null, eligible: seat.eligible, deck: seat.deckNote, auth });
+        }
+        if (body.op === "enter" && (body.code ?? "").trim().startsWith("#")) return Response.json({ error: "That table is gone." }, { status: 400 });
         if (body.op === "join" || body.op === "host" || body.op === "enter") {
           const read = await readSeat(body);
           if ("error" in read && "status" in read) return Response.json({ error: read.error }, { status: read.status });

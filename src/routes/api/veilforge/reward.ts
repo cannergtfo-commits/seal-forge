@@ -29,6 +29,7 @@ export const Route = createFileRoute("/api/veilforge/reward")({
           return Response.json({ error: "down" }, { status: 503 });
         }
         if ("error" in found) {
+          if (found.error === "tournament") return Response.json({ error: "Tournament matches give XP only. Prizes come from the tournament pool." }, { status: 400 });
           const status = found.error === "missing" || found.error === "not-winner" ? 400 : 200;
           return Response.json({ error: found.error === "not-winner" || found.error === "missing" ? "This win was not recorded on the server table." : found.error }, { status });
         }

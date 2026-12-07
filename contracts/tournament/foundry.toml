@@ -1,0 +1,28 @@
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+libs = ["lib"]
+allow_paths = [".."]
+solc_version = "0.8.24"
+evm_version = "paris"
+optimizer = true
+optimizer_runs = 200
+remappings = [
+  "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+  "forge-std/=lib/forge-std/src/",
+  "@seal-forge/=../",
+]
+deny = "warnings"
+
+[fuzz]
+runs = 512
+
+[invariant]
+runs = 256
+depth = 150
+fail_on_revert = true
+
+[lint]
+lint_on_build = false

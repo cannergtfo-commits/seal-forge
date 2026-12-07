@@ -74,13 +74,42 @@ const rewardsAbi = [
   },
 ] as const;
 
-function seatId(): string {
-  const key = "veilforge-seat";
-  const existing = sessionStorage.getItem(key);
-  if (existing) return existing;
-  const next = `p${Math.random().toString(36).slice(2, 10)}`;
-  sessionStorage.setItem(key, next);
-  return next;
+const SEAT_KEY = "veilforge-seat-v2";
+
+function clearSeat() {
+  try {
+    sessionStorage.removeItem(SEAT_KEY);
+    sessionStorage.removeItem("veilforge-seat");
+  } catch {
+    /* storage blocked: the next seat request asks the server again */
+  }
+}
+
+/**
+ * The queue seat id comes from the server and is bound to this session's wallet (or to "guest"),
+ * so nobody can choose, guess or replay someone else's seat. Reused across reconnects in this tab.
+ */
+async function seatId(token?: string): Promise<string> {
+  const bound = token ? (readSession()?.address ?? "").toLowerCase() : "";
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SEAT_KEY) ?? "null") as { id?: unknown; bound?: unknown } | null;
+    if (saved && typeof saved.id === "string" && saved.bound === bound) return saved.id;
+  } catch {
+    /* unreadable: ask for a fresh one */
+  }
+  const res = await fetch("/api/veilforge/queue", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ op: "seat", token }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
+  if (!data.id) throw new Error(data.error || "The queue did not give us a seat.");
+  try {
+    sessionStorage.setItem(SEAT_KEY, JSON.stringify({ id: data.id, bound }));
+  } catch {
+    /* fine: one seat per page load */
+  }
+  return data.id;
 }
 
 function flip(side: 0 | 1, you: 0 | 1): 0 | 1 {
@@ -161,7 +190,10 @@ function viewAsMatch(view: View): Match {
   };
 }
 
-export function Ranked({ onBack }: { onBack: () => void }) {
+/** Tournament mode: the bracket screen opens Ranked for one match at a private '#' table. */
+export type TourneySeat = { id: string; title: string; rival: string };
+
+export function Ranked({ onBack, tourney }: { onBack: () => void; tourney?: TourneySeat }) {
   const { key, address: player } = usePlayer();
   const address = player ?? "";
   const [faction, setFaction] = useState<Faction>("elf");
@@ -200,6 +232,8 @@ export function Ranked({ onBack }: { onBack: () => void }) {
   const pollGen = useRef(0);
   const gate = useRef(Promise.resolve());
   const seatEpoch = useRef(0);
+  /** Session token the current seat is bound to (sent with act / bot / leave / poll). */
+  const seatToken = useRef<string | undefined>(undefined);
   const friendNow = useRef<typeof friend>(null);
   friendNow.current = friend;
 
@@ -309,7 +343,7 @@ export function Ranked({ onBack }: { onBack: () => void }) {
       void fetch("/api/veilforge/queue", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ op: "leave", id: seat, epoch }),
+        body: JSON.stringify({ op: "leave", id: seat, epoch, token: seatToken.current }),
         keepalive: true,
       }).catch(() => undefined);
     };
@@ -321,10 +355,11 @@ export function Ranked({ onBack }: { onBack: () => void }) {
     if (!id || id === "seeking") return;
     const gen = pollGen.current;
     const timer = window.setInterval(() => {
-      void fetch(`/api/veilforge/queue?id=${id}`)
+      void fetch(`/api/veilforge/queue?id=${id}`, { headers: seatToken.current ? { "x-seal-session": seatToken.current } : {} })
         .then((res) => res.json())
-        .then((data: { status?: string; waitMs?: number; view?: View | null; claim?: Claim | null; reward?: string; code?: string; error?: string; epoch?: number }) => {
+        .then((data: { status?: string; waitMs?: number; view?: View | null; claim?: Claim | null; reward?: string; code?: string; error?: string; epoch?: number; seat?: string }) => {
           if (gen !== pollGen.current) return;
+          if (data.seat === "invalid") clearSeat();
           if (typeof data.epoch === "number" && data.epoch > 0) seatEpoch.current = data.epoch;
           if (data.status === "missing") {
             setView((prev) => (prev && prev.winner !== null ? prev : null));
@@ -381,7 +416,8 @@ export function Ranked({ onBack }: { onBack: () => void }) {
       const book = address ? readBook(address) : null;
       const found = book && book.deck.length === 20 ? deckSeal(book.deck) : null;
       const deck = useSealed && found?.ok && (found.seal === faction || found.seal === "veil") ? book!.deck : null;
-      return { id: seatId(), name: book?.name || "Duelist", faction, address, deck, stage };
+      seatToken.current = undefined;
+      return { id: await seatId(), name: book?.name || "Duelist", faction, address, deck, stage };
     }
     const session = readSession();
     let name = address ? address.slice(0, 6) : "Duelist";
@@ -402,7 +438,8 @@ export function Ranked({ onBack }: { onBack: () => void }) {
     }
     // The server derives the wallet from this signed session; without it the seat plays as a guest (no XP or BzB).
     const token = session && session.token !== "device" && address && session.address.toLowerCase() === address.toLowerCase() ? session.token : undefined;
-    return { id: seatId(), name, faction, address, deck, stage, token };
+    seatToken.current = token;
+    return { id: await seatId(token), name, faction, address, deck, stage, token };
   }
 
   function noteDeck(deck?: string) {
@@ -466,6 +503,7 @@ export function Ranked({ onBack }: { onBack: () => void }) {
         body: JSON.stringify({ op: "join", ...body }),
       });
       const data = (await res.json()) as { view?: View | null; error?: string; deck?: string; epoch?: number };
+      if ((data as { seat?: string }).seat === "invalid") clearSeat();
       if (data.error) {
         setError(data.error);
         return;
@@ -479,9 +517,10 @@ export function Ranked({ onBack }: { onBack: () => void }) {
         const botRes = await fetch("/api/veilforge/queue", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ op: "bot", id: body.id }),
+          body: JSON.stringify({ op: "bot", id: body.id, token: seatToken.current }),
         });
         const botData = (await botRes.json()) as { view?: View | null; error?: string; epoch?: number };
+        if ((botData as { seat?: string }).seat === "invalid") clearSeat();
         if (typeof botData.epoch === "number" && botData.epoch > 0) seatEpoch.current = botData.epoch;
         if (botData.error) setError(botData.error);
         else if (botData.view) setView(botData.view);
@@ -516,6 +555,7 @@ export function Ranked({ onBack }: { onBack: () => void }) {
         body: JSON.stringify({ op: "host", ...body }),
       });
       const data = (await res.json()) as { view?: View | null; code?: string | null; error?: string; deck?: string; epoch?: number };
+      if ((data as { seat?: string }).seat === "invalid") clearSeat();
       if (data.error) setError(data.error);
       else {
         noteDeck(data.deck);
@@ -551,6 +591,7 @@ export function Ranked({ onBack }: { onBack: () => void }) {
         body: JSON.stringify({ op: "enter", ...body, code: next }),
       });
       const data = (await res.json()) as { view?: View | null; error?: string; deck?: string; epoch?: number };
+      if ((data as { seat?: string }).seat === "invalid") clearSeat();
       if (data.error) setError(data.error);
       else {
         noteDeck(data.deck);
@@ -568,6 +609,41 @@ export function Ranked({ onBack }: { onBack: () => void }) {
   }
 
   enterRef.current = enter;
+
+  async function takeTourneySeat() {
+    if (!tourney) return;
+    await gate.current;
+    armArenaMusic();
+    setBusy(true);
+    setError(null);
+    try {
+      const body = await seatBody();
+      if (!body.token) {
+        setError("Sign in first: tournament matches count only for signed-in wallets.");
+        return;
+      }
+      const res = await fetch("/api/veilforge/queue", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op: "tourney", ...body, tournament: tourney.id }),
+      });
+      const data = (await res.json()) as { view?: View | null; error?: string; deck?: string; epoch?: number };
+      if ((data as { seat?: string }).seat === "invalid") clearSeat();
+      if (data.error) setError(data.error);
+      else {
+        noteDeck(data.deck);
+        if (typeof data.epoch === "number" && data.epoch > 0) seatEpoch.current = data.epoch;
+        queueSeat.current = body.id;
+        setHostCode("");
+        setId(body.id);
+        if (data.view) setView(data.view);
+      }
+    } catch {
+      setError("Could not reach the tournament table.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function leave(opts?: { keepBoard?: boolean }) {
     pollGen.current += 1;
@@ -589,7 +665,7 @@ export function Ranked({ onBack }: { onBack: () => void }) {
       ? fetch("/api/veilforge/queue", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ op: "leave", id: seat, epoch }),
+          body: JSON.stringify({ op: "leave", id: seat, epoch, token: seatToken.current }),
         }).then(
           () => undefined,
           () => undefined,
@@ -723,9 +799,10 @@ export function Ranked({ onBack }: { onBack: () => void }) {
     const res = await fetch("/api/veilforge/queue", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ op: "act", id, action }),
+      body: JSON.stringify({ op: "act", id, action, token: seatToken.current }),
     });
-    const data = (await res.json()) as { view?: View | null; error?: string; claim?: Claim | null; reward?: string };
+    const data = (await res.json()) as { view?: View | null; error?: string; claim?: Claim | null; reward?: string; seat?: string };
+    if (data.seat === "invalid") clearSeat();
     if (data.error) setError(data.error);
     if (data.view) setView(data.view);
     if (data.claim) setClaim(data.claim);
@@ -806,13 +883,22 @@ export function Ranked({ onBack }: { onBack: () => void }) {
           void leave({ keepBoard: true });
         }}
         stage={view.stage ?? (stageOwned.includes(stageOn) ? stageOn : 0)}
-        onRematch={() => {
-          void leave();
-          setView(null);
-          setClaim(null);
-        }}
+        onRematch={
+          tourney
+            ? undefined
+            : () => {
+                void leave();
+                setView(null);
+                setClaim(null);
+              }
+        }
         winnerExtra={
           <div className="mt-3">
+            {tourney && (
+              <p className="mb-2 text-sm text-bone">
+                {view.winner === view.you ? "You advance in the bracket." : "Your tournament run ends here."} Back takes you to the bracket for {tourney.title}.
+              </p>
+            )}
             <p className="text-sm text-ash">Signed-in accounts gain 20 XP for a win and lose 10 XP for a loss.</p>
             {xpNote && <p className="mt-2 text-sm text-bone">{xpNote}</p>}
             {view.winner === view.you && claim && (
@@ -832,6 +918,87 @@ export function Ranked({ onBack }: { onBack: () => void }) {
           </div>
         }
       />
+    );
+  }
+
+  if (tourney) {
+    return (
+      <>
+        <header className="mx-auto flex w-full max-w-5xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <button type="button" className="veil-btn" onClick={() => { void leave(); onBack(); }}>
+              Back
+            </button>
+            <div>
+              <p className="text-xs tracking-widest text-brass">TOURNAMENT MATCH</p>
+              <h1 className="text-lg font-medium leading-tight">{tourney.title}</h1>
+            </div>
+          </div>
+        </header>
+        <main className="mx-auto grid max-w-5xl gap-4 px-4 pb-10">
+          <section className="rounded-md border border-brass bg-panel p-4">
+            <p className="text-sm leading-relaxed text-ash">
+              Your bracket opponent is <span className="text-bone">{tourney.rival}</span>. Pick a seal and deck, then take your seat. The match starts as soon as both of you are seated. If your rival never sits down, you win by forfeit when the check-in timer runs out. Leaving a match counts as a loss.
+            </p>
+            {!signedIn && address && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <p className="text-sm text-bone">Sign in so this match counts.</p>
+                <button type="button" className="veil-btn veil-btn-primary" disabled={busy || signing} onClick={() => void signInForXp()}>
+                  {signing ? "Signing…" : "Sign in"}
+                </button>
+              </div>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              {SEALS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={faction === item.id ? "veil-btn veil-btn-primary" : "veil-btn"}
+                  disabled={Boolean(id)}
+                  onClick={() => {
+                    setFaction(item.id);
+                    if (!sealed || (sealed.seal !== "veil" && item.id !== sealed.seal)) setUseSealed(false);
+                  }}
+                >
+                  {item.name}
+                </button>
+              ))}
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" className={!useSealed ? "veil-btn veil-btn-primary" : "veil-btn"} disabled={Boolean(id)} onClick={() => setUseSealed(false)}>
+                Starter deck
+              </button>
+              <button
+                type="button"
+                className={useSealed ? "veil-btn veil-btn-primary" : "veil-btn"}
+                disabled={!sealed || Boolean(id)}
+                onClick={() => {
+                  if (!sealed) return;
+                  setUseSealed(true);
+                  if (sealed.seal !== "veil") setFaction(sealed.seal);
+                }}
+              >
+                {sealed ? `Sealed · ${sealed.name || "Deck"}` : "No sealed deck"}
+              </button>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              {!id ? (
+                <button type="button" className="veil-btn veil-btn-primary" disabled={busy || !signedIn} onClick={() => void takeTourneySeat()}>
+                  {busy ? "Seating…" : "Take your seat"}
+                </button>
+              ) : (
+                <>
+                  <p className="text-sm text-bone">Seated. Waiting for {tourney.rival}…</p>
+                  <button type="button" className="veil-btn" onClick={() => void leave()}>
+                    Stand up
+                  </button>
+                </>
+              )}
+            </div>
+          </section>
+          {error && <p className="text-sm text-danger">{error}</p>}
+        </main>
+      </>
     );
   }
 
