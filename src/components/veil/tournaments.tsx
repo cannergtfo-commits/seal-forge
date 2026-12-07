@@ -1015,7 +1015,15 @@ export function TourneyView({ id, config, onBack, onPlay }: { id: string; config
 
           <section className="grid content-start gap-3">
             <SignInNote auth={auth} />
-            {paidBlocked && <div className="tn-callout"><p className="text-sm">Paid tournaments are coming soon on this server. You can browse, but joining and claims are switched off.</p></div>}
+            {paidBlocked && (
+              <div className="tn-callout">
+                <p className="text-sm">
+                  {t.chainTid && t.escrow
+                    ? "New paid sign-ups are paused on this server. Claims and refunds still go straight to the escrow below."
+                    : "Paid tournaments are coming soon on this server. You can browse, but joining is switched off."}
+                </p>
+              </div>
+            )}
 
             {you?.match && t.status === "running" && (
               <div className="tn-callout">
@@ -1101,7 +1109,7 @@ export function TourneyView({ id, config, onBack, onPlay }: { id: string; config
               )}
 
               {paid && escrow && t.chainTid && chain && (
-                <ClaimPanel t={t} chain={chain} myPlace={myPlace} busy={busy || paidBlocked} shares={shares} escrow={escrow} run={run} localKey={auth.key} />
+                <ClaimPanel t={t} chain={chain} myPlace={myPlace} busy={busy} shares={shares} escrow={escrow} run={run} localKey={auth.key} />
               )}
               {!paid && t.status === "done" && <p className="tn-note">{myPlace !== null ? `You finished ${placeName(myPlace)}. Free brackets pay glory only.` : "Free bracket: glory only."}</p>}
               {(t.status === "cancelled" || t.status === "refund") && !paid && <p className="tn-note">{t.note === "underfilled" ? "Not enough players signed up, so this one was called off." : "This tournament was cancelled."}</p>}
