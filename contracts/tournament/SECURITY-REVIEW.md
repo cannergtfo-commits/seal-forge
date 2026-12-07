@@ -1,5 +1,7 @@
 # TournamentEscrow — INTERNAL security review
 
+> **Update (2026-12-06, review round 2).** The head of security reviewed this contract over 7 passes (report: `tournament-escrow-review.md`, NO-GO with 3 mediums). The fixes are merged on this branch: per-tournament signer binding (M-2), an owner-veto review window of 6 hours before any payout (M-1), settled-block entrant reads (M-3), plus L-1, L-2, L-4, L-5, L-6 (table at the end). **Internal finding 2 below is REVERSED**: re-signing with the new key after a rotation is exactly the attack M-2 describes, so the server no longer does it. A rotation now makes unfinalized tournaments refund-only (100% back). The external audit is still recommended.
+
 > **This is an INTERNAL review by the Seal Forge dev agent, not an independent audit.**
 > The contract holds player funds. **An external audit by an independent firm is still recommended before any Polygon mainnet deploy.**
 
@@ -25,7 +27,7 @@
 | # | Finding | Severity | Status / fix | Test |
 |---|---|---|---|---|
 | 1 | Tournament-table wins (`#` codes) went through the normal reward path and could be farmed for VeilRewards vouchers / daily BzB win slots (play your own alt in a private bracket). | **Medium** (economic, server-side) | **Fixed.** `#` rooms are flagged `noPrize`: XP still granted, `rewardGate` is `none`, `claimFor`/`scoredPrizeFor` never reserve a prize or take a daily-win slot, API returns 400. VeilRewards and the ranked/friend path are unchanged. | `src/veil/tourney-rewards.test.ts` |
-| 2 | After `setResultsSigner` rotation, results already signed by the retired key for still-open tournaments could no longer be posted; those tournaments would fall through to refunds instead of paying winners. | Low (operational) | **Fixed.** The server re-derives the signature every tick for finished paid tournaments and replaces it if it changed. | `src/veil/tournaments.test.ts` (re-sign after rotation) |
+| 2 | After `setResultsSigner` rotation, tournaments bound to the retired signer can no longer be finalized. | Low (operational) | **Reversed by M-2.** The earlier fix (server re-signs with the new key) let a new signer decide results of tournaments players joined under another key. Now each tournament is bound to its creation-time signer; after a rotation it refunds 100% (`isRefundable`), the server shows `refund / signer-retired` and does not re-sign. | `tournaments.test.ts` (rotation → refund, no re-sign); `AuditPoC.t.sol`; e2e `rotate` |
 | 3 | `cancel` / `cancelWithSignature` were not `nonReentrant`. No external call path was found that could exploit this. | Informational | **Fixed** (defence in depth). | existing cancel tests |
 | 4 | `_claim` transferred card prizes for one place before marking later places claimed (Slither `reentrancy-no-eth`). Not exploitable (function is `nonReentrant`, winners are distinct), but not CEI. | Informational | **Fixed.** Mark all places + compute total first, then send cards, then pay. | `test_cardHookReentryBlocked_andOnlyHurtsItself` |
 | 5 | Aderyn H-1 "state change after external call" in `createTournament` (`_acceptingCards = false` after pulling cards). | False positive | Function is `nonReentrant`; the flag only gates `onERC1155Received` from allow-listed card contracts with `operator == escrow`. | `test_cardHookReentryBlocked_andOnlyHurtsItself` |
@@ -43,7 +45,7 @@
 | Pause semantics | Pause blocks **only** new tournaments. Joining, finalizing, claiming, refunding, reclaiming and fee claims keep working, so funds can never be frozen by the owner. |
 | Cancel/refund races | Creator cancel only before start; signer cancel only while Open; finalize only in `[start, start+window)`; refunds only after cancel, underfill at start, or window expiry without a result. States are mutually exclusive. |
 | Timestamp edges | join `< start` ≤ finalize `< start + window` ≤ expiry-refund; boundaries tested at exactly `start-1`, `start`, `start+window-1`, `start+window`. |
-| Signer rotation | Old signer retired permanently (can't be re-set). Open tournaments keep working because the server re-signs with the new key (finding 2). |
+| Signer rotation | Old signer retired permanently (can't be re-set). Unfinalized tournaments bound to it become refund-only (see the update note above); finalized ones are unaffected. |
 | Stuck funds | Every path that takes funds has an exit: pay-out, host take, refund, reclaim, fee claim. Invariant confirms balance == owed at every step. |
 
 ## Slither summary (after fixes)
@@ -51,7 +53,7 @@
 `arbitrary-send-eth` (only pays `msg.sender` or the immutable fee recipient), `calls-loop` (bounded ≤ 8), `reentrancy-benign` (`_acceptingCards` flag, under `nonReentrant`), `uninitialized-local` (intentional zero init), `unused-return` (`tryRecover` error is checked via the address), `timestamp` (by design), `cyclomatic-complexity`, `low-level-calls` (POL `call`). No medium/high remain.
 
 ## Remaining risks (accepted, documented)
-1. **Trusted results signer.** It can choose winners among *entrants* (or cancel → full refunds) for tournaments inside their play window. It can't send funds to a non-entrant. Mitigation: dedicated key, file mode 0600, rotate via Safe on any doubt.
+1. **Trusted results signer.** It can choose winners among *entrants* (or cancel → full refunds) for tournaments inside their play window. A bad result can be vetoed by the Safe inside the 6-hour review window (then everyone is refunded 100%), so a leaked key can delay or cancel a payout but not complete a theft unless the Safe misses the window; see `docs/tournament-runbook.md`. It can't send funds to a non-entrant. Mitigation: dedicated key, file mode 0600, rotate via Safe on any doubt.
 2. **Sybil entrants.** A player can fill seats with alts and win their own tournament; the server picks winners from played matches. Economic exposure is limited to the players' own buy-ins plus any creator guarantee; no VeilRewards exposure (finding 1).
 3. **Stray direct transfers** of POL (e.g. `selfdestruct`), BzB or NFTs sent outside the contract's functions are unrecoverable (no admin sweep, by design). Payouts are unaffected.
 4. **Unclaimed prizes and refunds are held forever**; there is no expiry or sweep.
@@ -62,3 +64,21 @@
 9. A finalize racing the window end loses (tx after `start+window` reverts → refunds).
 10. Polygon validator timestamp drift (seconds) around boundaries.
 11. **No external audit yet** — strongly recommended before mainnet.
+
+## Round 2 status (head-of-security findings)
+| ID | Finding | Status | Evidence |
+|---|---|---|---|
+| M-1 | Signer key holder could take the pool of every joinable tournament with no review window | **Fixed**: `finalize` starts a `resultDelay` window (6 h default, ≥ 1 h enforced on 137, ≤ 7 d); nothing is claimable before `claimableAt`; owner-only `vetoResult` cancels inside the window (100% refunds, no fee). The owner still cannot move funds. | `AuditPoC.t.sol`, invariants with veto, e2e `veto` |
+| M-2 | Signer rotation let the new signer decide old tournaments | **Fixed**: `signerOf[id]` fixed at creation; retired bound signer ⇒ refundable, joins stop; server signs only when `signerOf(id)` is its key | contract + server tests, e2e `rotate` |
+| M-3 | Entrants read from a reorgable head | **Fixed**: server seeds paid brackets from a settled block (`finalized` tag, else head − 128) past start, refuses incomplete scans | `tournaments.test.ts`, `tournament-chain` |
+| L-1 | Contract winner without ERC-1155 receiver could not claim tokens | **Fixed**: `claimTokensOnly` + `claimCards` (cards stay pending; `CardsClaimed`) | `test_fix_L1_*`, invariants (liabilities include pending cards), e2e `claim` |
+| L-2 | Host-take with a dust guarantee | **Fixed** on chain (`guaranteed ≥ buyIn × minPlayers` when buy-ins go to the host), in the server, and with a UI warning | `test_fix_L2_*`, validateDraft tests, e2e `setup` |
+| L-3 | Deploy overrides not pinned on 137 | **Fixed** (`3ffdf42`): Safe, tokens and cards pinned, threshold ≥ 2 checked, `ALLOW_CUSTOM_OWNER` needed to deviate | deploy script |
+| L-4 | Queue seat ids guessable | **Fixed**: HMAC seat ids bound to the session wallet, checked on every queue call and poll | `seat-token.test.ts`, e2e (forged and stolen seat refused) |
+| L-5 | Public GET triggered chain RPC and was unthrottled | **Fixed**: per-IP/per-wallet rate limits (per process), background scheduler, cached chain reads | `rate-limit.test.ts` |
+| L-6 | Duplicate `chain_tid` rows, racy critical sections | **Fixed**: unique index on `(chain_id, escrow, chain_tid)` (migration 0021), DB lease + compare-and-set (the pool has no transactions) | `tournaments-db.test.ts` |
+| L-7 | 2-of-2 Safe has no liveness margin | **Open (ops)**: move to 2-of-3 with hardware keys before the first paid tournament; steps in `docs/tournament-runbook.md` | runbook |
+| I-6 | Veto / rotation refunds give owner-affiliated entrants a free option | **Residual**: veto policy published (veto only on mismatch or key misuse, every veto logged) and the monitor alerts | runbook |
+| I-1 | Results signer is a hot key | **Open (accepted)**: mitigated by the veto window and the monitor; move to a KMS/HSM if volume grows | runbook |
+
+Additional gaps: the Finalized-event monitor runs inside the server (run an independent watcher too); rate limits are per process; the Safe is still 2-of-2 until moved to 2-of-3 with hardware keys (runbook); no independent external audit yet.
