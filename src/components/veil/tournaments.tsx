@@ -30,7 +30,7 @@ import {
 import "./tournaments.css";
 
 const UNIT: Record<TourneyToken, string> = { free: "", bzb: "BzB", pol: "POL" };
-const GAS_NOTE = "Each transaction costs a little POL for gas, usually well under 0.05 POL.";
+const GAS_NOTE = "Each transaction costs a little POL for gas (the amount shown in your wallet before you confirm).";
 
 function cx(...parts: Array<string | false | null | undefined>) {
   return parts.filter(Boolean).join(" ");
@@ -649,7 +649,7 @@ export function CreateForm({ config, onCreated }: { config: TourneyConfig | null
             <>
               <p className="tn-note">Offer card NFTs from your wallet: a prize for a place, or a bonus every player can claim after the final. Joiner bonuses lock one set per seat; unused ones come back to you.</p>
               {owned === null ? (
-                <p className="tn-note">Reading your cards…</p>
+                <p className="tn-note">{auth.address ? "Reading your cards…" : "Connect a wallet to offer cards."}</p>
               ) : owned.length === 0 ? (
                 <p className="tn-note">This wallet holds no Seal Forge card NFTs.</p>
               ) : (

@@ -27,4 +27,4 @@ RESULTS_SIGNER=0x<fresh signer> ESCROW_OWNER=0x<safe> ALLOW_POLYGON_MAINNET=1 \
 Then set `TOURNEY_ESCROW`, `TOURNEY_SIGNER_FILE` (or `TOURNEY_SIGNER_KEY`) on the game server. See the PR description.
 
 ## Local end-to-end
-`e2e/local-fork-e2e.mjs` drives the whole flow against an anvil Polygon fork (refuses non-localhost RPCs). Setup, play and claim steps; see the header of the file.
+`e2e/local-fork-e2e.mjs` drives the whole flow against an anvil Polygon fork (refuses non-localhost RPCs). Steps `setup` (create+join five tournaments, cancel, refund) and `play` (bracket, byes, signed results); claims are then exercised through the in-game UI. See the file header.

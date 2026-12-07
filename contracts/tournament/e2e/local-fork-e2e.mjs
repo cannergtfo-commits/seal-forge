@@ -1,6 +1,7 @@
+// Claims/refunds/reclaims are then done through the real in-game UI (headless browser) against the same fork.
 // Local-only end-to-end run of the tournament system against an anvil Polygon fork.
 // Uses throwaway keys generated into the scratch dir. Refuses any RPC that is not localhost. Never touches mainnet.
-//   node --experimental-strip-types contracts/tournament/e2e/local-fork-e2e.mjs setup|play|claim
+//   node --experimental-strip-types contracts/tournament/e2e/local-fork-e2e.mjs setup|play
 import { readFileSync, writeFileSync } from "node:fs";
 import { createPublicClient, createWalletClient, defineChain, erc20Abi, getAddress, http, parseEther, formatEther } from "viem";
 import { existsSync } from "node:fs";
@@ -188,60 +189,6 @@ async function play() {
   save(s);
 }
 
-async function claim() {
-  const s = load();
-  const who = (w) => W.find((x) => x.address.toLowerCase() === w.toLowerCase());
-  const gp = await pub.getGasPrice();
-  // POL cup: pool = 2 + 3*1 = 5 POL, split 70/30.
-  const pol = s.tn.pol;
-  const [first, second] = pol.winners.map(who);
-  let b0 = await pub.getBalance({ address: first.address });
-  const c0 = await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [first.address, 1n] });
-  let r = await send(first, { address: ESCROW, abi: TOURNEY_ABI, functionName: "finalizeAndClaim", args: [BigInt(pol.chainTid), pol.winners.map(getAddress), pol.sig] });
-  let b1 = await pub.getBalance({ address: first.address });
-  check(b1 - b0 + r.gas * gp >= parseEther("3.49"), `champion got 3.5 POL via finalizeAndClaim (gas ${r.gas}) [net ${formatEther(b1 - b0)}]`);
-  check((await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [first.address, 1n] })) - c0 === 2n, "champion got 2 prize cards");
-  b0 = await pub.getBalance({ address: second.address });
-  r = await send(second, { address: ESCROW, abi: TOURNEY_ABI, functionName: "claim", args: [BigInt(pol.chainTid)] });
-  b1 = await pub.getBalance({ address: second.address });
-  check(b1 - b0 + r.gas * gp >= parseEther("1.49"), `runner-up got 1.5 POL via claim (gas ${r.gas})`);
-  try { await send(second, { address: ESCROW, abi: TOURNEY_ABI, functionName: "claim", args: [BigInt(pol.chainTid)] }); fail("double claim allowed"); } catch { log("  ok   double claim rejected"); }
-  for (const a of [W[1], W[2], W[3]]) {
-    const before = await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [a.address, 1n] });
-    await send(a, { address: ESCROW, abi: TOURNEY_ABI, functionName: "claimJoinerBonus", args: [BigInt(pol.chainTid)] });
-    const after = await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [a.address, 1n] });
-    check(after - before === 1n, `${a.address.slice(0, 8)} claimed the joiner bonus card`);
-  }
-  const h0 = await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [W[0].address, 1n] });
-  await send(W[0], { address: ESCROW, abi: TOURNEY_ABI, functionName: "claimHost", args: [BigInt(pol.chainTid)] });
-  const h1 = await pub.readContract({ address: CARDS, abi: cardsAbi, functionName: "balanceOf", args: [W[0].address, 1n] });
-  check(h1 - h0 === 1n, "host got the unused bonus card back for the empty seat");
-
-  // BzB cup: pool = 10 + 4*5 = 30 BzB, winner takes all.
-  const bzb = s.tn.bzb;
-  const champ = who(bzb.winners[0]);
-  const z0 = await pub.readContract({ address: BZB, abi: erc20Abi, functionName: "balanceOf", args: [champ.address] });
-  await send(champ, { address: ESCROW, abi: TOURNEY_ABI, functionName: "finalizeAndClaim", args: [BigInt(bzb.chainTid), bzb.winners.map(getAddress), bzb.sig] });
-  const z1 = await pub.readContract({ address: BZB, abi: erc20Abi, functionName: "balanceOf", args: [champ.address] });
-  check(z1 - z0 === parseEther("30"), `BzB champion got 30 BzB (${formatEther(z1 - z0)})`);
-  const forged = [...bzb.winners].reverse();
-  try { await send(W[4], { address: ESCROW, abi: TOURNEY_ABI, functionName: "finalize", args: [BigInt(s.tn.pol.chainTid), [getAddress(forged[0])], bzb.sig] }); fail("forged result accepted"); } catch { log("  ok   replayed/forged result rejected"); }
-
-  // Underfilled: refund + reclaim.
-  const u = s.tn.under;
-  const y0 = await pub.readContract({ address: BZB, abi: erc20Abi, functionName: "balanceOf", args: [W[2].address] });
-  await send(W[2], { address: ESCROW, abi: TOURNEY_ABI, functionName: "refund", args: [BigInt(u.chainTid)] });
-  const y1 = await pub.readContract({ address: BZB, abi: erc20Abi, functionName: "balanceOf", args: [W[2].address] });
-  check(y1 - y0 === parseEther("1"), "underfilled joiner refunded 1 BzB");
-  const k0 = await pub.readContract({ address: BZB, abi: erc20Abi, functionName: "balanceOf", args: [W[4].address] });
-  await send(W[4], { address: ESCROW, abi: TOURNEY_ABI, functionName: "reclaim", args: [BigInt(u.chainTid)] });
-  const k1 = await pub.readContract({ address: BZB, abi: erc20Abi, functionName: "balanceOf", args: [W[4].address] });
-  check(k1 - k0 === parseEther("3"), "creator reclaimed the 3 BzB guaranteed pool");
-  const left = await pub.readContract({ address: BZB, abi: erc20Abi, functionName: "balanceOf", args: [ESCROW] });
-  const leftPol = await pub.getBalance({ address: ESCROW });
-  check(left === 0n && leftPol === 0n, `escrow drained to zero after every claim (BzB ${left}, POL ${leftPol})`);
-}
-
 const step = process.argv[2];
-await ({ setup, play, claim }[step] ?? (() => { throw new Error("setup|play|claim"); }))();
+await ({ setup, play }[step] ?? (() => { throw new Error("setup|play"); }))();
 log(process.exitCode ? "E2E step FAILED" : `E2E step ${step} passed`);
