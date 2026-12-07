@@ -59,6 +59,8 @@ type Room = {
   deadline: number;
   botAt: number;
   clockKey: string;
+  /** Tournament table ('#' code): normal XP, but never a VeilRewards voucher or a daily-win slot. */
+  noPrize?: boolean;
 };
 
 type Ticket = {
@@ -181,6 +183,7 @@ type Snapshot = {
   scored: boolean;
   conceded: boolean;
   epochs: [number, number];
+  noPrize?: boolean;
 };
 
 const SNAPSHOT_REHYDRATE_MS = 30 * 60 * 1000;
@@ -205,6 +208,7 @@ function snapshotOf(room: Room): Snapshot {
     scored: room.scored,
     conceded: room.conceded,
     epochs: [epochOf(room.seats[0]), epochOf(room.seats[1])],
+    ...(room.noPrize ? { noPrize: true } : {}),
   };
 }
 
@@ -220,6 +224,7 @@ function roomFrom(snap: Snapshot): Room {
     botAt: Date.now() + 900,
     clockKey: clockKey(snap.match),
   };
+  if (snap.noPrize) room.noPrize = true;
   return room;
 }
 
@@ -618,6 +623,7 @@ type Prize = { matchId: `0x${string}`; player: `0x${string}` };
  * so the same matchId comes back after a reconnect or a restart.
  */
 async function claimFor(room: Room, seat: Side): Promise<Prize | null> {
+  if (room.noPrize) return null; // tournament tables never mint a win voucher or use a daily win
   const address = room.seats[seat].address;
   if (room.prize) return room.prize.player.toLowerCase() === address.toLowerCase() ? room.prize : null;
   if (room.match.winner !== seat) return null;
@@ -634,12 +640,13 @@ async function claimFor(room: Room, seat: Side): Promise<Prize | null> {
 }
 
 export type ScoredPrize = Prize;
-export type ScoredPrizeError = "missing" | "not-winner" | "needs-card" | "cap";
+export type ScoredPrizeError = "missing" | "not-winner" | "needs-card" | "cap" | "tournament";
 
 /** Prize for a win this server already scored. Used by POST /api/veilforge/reward. */
 export async function scoredPrizeFor(address: string, roomId: string): Promise<{ prize: ScoredPrize; created: boolean } | { error: ScoredPrizeError }> {
   const room = await roomById(roomId);
   if (!room || room.match.winner === null) return { error: "missing" };
+  if (room.noPrize) return { error: "tournament" };
   if (!room.scored) pendingScores.push(...scoreRoom(room));
   if (!room.scored) return { error: "missing" };
   const seat = room.match.winner;
@@ -686,6 +693,7 @@ export function rewardGate(id: string): "none" | "needs-card" | "ready" {
   const ticket = tickets.get(id);
   const room = ticket?.roomId ? rooms.get(ticket.roomId) : undefined;
   if (!ticket || !room || room.match.winner === null) return "none";
+  if (room.noPrize) return "none";
   const seat: Side = room.seats[0].id === id ? 0 : 1;
   if (room.match.winner !== seat) return "none";
   if (!room.seats[seat].eligible) return "needs-card";
@@ -823,6 +831,10 @@ export function joinLobby(
     { id: host.id, name: host.name, faction: host.faction, address: host.address, bot: null, deck: host.deck, eligible: host.eligible, stage: host.stage },
     { id: guest.id, name: guest.name, faction: guest.faction, address: guest.address, bot: null, deck: guest.deck, eligible: guest.eligible, stage: guest.stage },
   );
+  if (key.startsWith("#")) {
+    room.noPrize = true;
+    markDirty(room);
+  }
   host.roomId = room.id;
   guest.roomId = room.id;
   host.seen = Date.now();
