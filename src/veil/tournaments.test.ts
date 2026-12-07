@@ -381,6 +381,36 @@ describe("tournament lifecycle (PGLite)", () => {
     assert.equal(d.note, "underfilled");
   });
 
+  it("paid: a stale entrant read that misses verified joiners postpones the start, never refunds a full bracket (round-2 flake)", async () => {
+    const t0 = Date.now();
+    const paid = { escrow: W(0xe5), chainId: 31337 };
+    const made = await createTournament(sql, W(90), { name: "Stale Cup", token: "pol", buyIn: "1", size: 4, startInMinutes: 10 }, { paid, now: t0 });
+    assert.ok(made.ok);
+    if (!made.ok) return;
+    assert.ok((await confirmCreate(sql, made.id, W(90), 909n, "0xf1a")).ok);
+    for (const n of [91, 92, 93]) assert.ok((await joinTournament(sql, made.id, W(n), `P${n}`, { now: t0, chainVerified: true, joinTx: `0xj${n}` })).ok);
+    // The entrant hook answers from a settled block that predates the joins: [] (the old e2e failure), then a partial set.
+    await tick(sql, made.id, { now: t0 + 11 * MIN, entrants: async () => [] });
+    assert.equal((await tournamentDetail(sql, made.id, null))!.status, "open", "an empty read with verified joiners is uncertainty, not underfill");
+    await tick(sql, made.id, { now: t0 + 11 * MIN, entrants: async () => [W(91)] });
+    assert.equal((await tournamentDetail(sql, made.id, null))!.status, "open");
+    // Still uncertain past the play window: the escrow refunds every entrant itself, the row follows as expired.
+    const late = await createTournament(sql, W(94), { name: "Stale Late", token: "pol", buyIn: "1", size: 4, startInMinutes: 10 }, { paid, now: t0 });
+    assert.ok(late.ok);
+    if (late.ok) {
+      assert.ok((await confirmCreate(sql, late.id, W(94), 910n, "0xf1b")).ok);
+      assert.ok((await joinTournament(sql, late.id, W(95), "P95", { now: t0, chainVerified: true, joinTx: "0xj95" })).ok);
+      assert.ok((await joinTournament(sql, late.id, W(96), "P96", { now: t0, chainVerified: true, joinTx: "0xj96" })).ok);
+      await tick(sql, late.id, { now: t0 + 10 * MIN + 30 * 24 * 3_600_000, entrants: async () => [] });
+      const d = (await tournamentDetail(sql, late.id, null))!;
+      assert.equal(d.status, "refund");
+      assert.equal(d.note, "expired");
+    }
+    // A settled read that sees every joiner seeds the bracket.
+    await tick(sql, made.id, { now: t0 + 12 * MIN, entrants: async () => [W(91), W(92), W(93)], rand: () => 0.3 });
+    assert.equal((await tournamentDetail(sql, made.id, null))!.status, "running");
+  });
+
   it("pending paid drafts expire", async () => {
     const t0 = Date.now();
     const made = await createTournament(sql, W(60), { name: "Never Paid", token: "pol", buyIn: "1" }, { paid: { escrow: W(0xe5), chainId: 137 }, now: t0 });

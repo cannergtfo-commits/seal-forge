@@ -9,7 +9,7 @@ const A = "0x00000000000000000000000000000000000000a1";
 const B = "0x00000000000000000000000000000000000000b2";
 const START = 1_800_000_000n;
 
-type Fake = { finalized?: { number: bigint; timestamp: bigint } | "unsupported"; head: bigint; byNumber?: Record<string, bigint>; joined: number; entrants: string[]; logs: string[] };
+type Fake = { finalized?: { number: bigint; timestamp: bigint } | "unsupported"; head: bigint; byNumber?: Record<string, bigint>; joined: number; entrants: string[]; logs: string[]; createdAt?: bigint };
 
 function client(f: Fake) {
   const seen: { reads: Array<bigint | undefined>; logsTo: bigint[] } = { reads: [], logsTo: [] };
@@ -27,6 +27,16 @@ function client(f: Fake) {
     async readContract(args: { functionName: string; args: unknown[]; blockNumber?: bigint }) {
       seen.reads.push(args.blockNumber);
       if (args.functionName === "getTournament") {
+        if (f.createdAt !== undefined && args.blockNumber !== undefined && args.blockNumber < f.createdAt) {
+          // Before the create tx the escrow returns the zero struct (no revert for an unknown id).
+          return [
+            { creator: "0x0000000000000000000000000000000000000000", token: "0x0000000000000000000000000000000000000000", buyIn: 0n, guaranteed: 0n, pool: 0n, hostTake: 0n, maxPlayers: 0, minPlayers: 0, joined: 0, buyInsToPool: false, hostClaimed: false, status: 0, startTime: 0n, playWindow: 0n },
+            [],
+            [],
+            [],
+            [],
+          ];
+        }
         return [
           { creator: A, token: "0x0000000000000000000000000000000000000000", buyIn: 1n, guaranteed: 0n, pool: 0n, hostTake: 0n, maxPlayers: 8, minPlayers: 2, joined: f.joined, buyInsToPool: true, hostClaimed: false, status: 1, startTime: START, playWindow: 3600n },
           [10_000],
@@ -35,11 +45,12 @@ function client(f: Fake) {
           [],
         ];
       }
-      if (args.functionName === "isEntrant") return f.entrants.includes(String(args.args[1]).toLowerCase());
+      if (args.functionName === "isEntrant") return !(f.createdAt !== undefined && args.blockNumber !== undefined && args.blockNumber < f.createdAt) && f.entrants.includes(String(args.args[1]).toLowerCase());
       throw new Error(`unexpected ${args.functionName}`);
     },
-    async getLogs(args: { toBlock: bigint }) {
+    async getLogs(args: { fromBlock: bigint; toBlock: bigint }) {
       seen.logsTo.push(args.toBlock);
+      if (f.createdAt !== undefined && args.toBlock < f.createdAt) return [];
       return f.logs.map((player) => ({ args: { player } }));
     },
   };
@@ -69,5 +80,22 @@ describe("paid bracket entrants are read from a settled block past startTime", (
     const head = 1_000n;
     const { c } = client({ finalized: "unsupported", head, byNumber: { [String(head - SETTLE_DEPTH)]: START + 10n }, joined: 0, entrants: [], logs: [] });
     assert.deepEqual(await settledBlock(c), { number: head - SETTLE_DEPTH, timestamp: START + 10n });
+  });
+
+  // Round-2 e2e flake: anvil serves "finalized" as head - 64. With automine and nothing mined during the 5 minute
+  // wait for the start, the settled block still predates the createTournament tx, where getTournament returns the
+  // zero struct (startTime 0, joined 0). That used to come back as [] and the scheduler refunded all three full
+  // tournaments as "underfilled".
+  it("never reads a tournament that does not exist yet at the settled block as 0 entrants (fresh-fork flake)", async () => {
+    const head = 1_000n;
+    const createdAt = 980n; // created + joined 20 blocks ago
+    const fork = { finalized: { number: head - 64n, timestamp: START + 300n }, head, joined: 3, entrants: [A, B, "0x00000000000000000000000000000000000000c3"], logs: [A, B, "0x00000000000000000000000000000000000000c3"], createdAt };
+    // Server knows the createBlock: refuse before even reading.
+    await assert.rejects(chainEntrants(1n, { known: [A, B], fromBlock: createdAt }, {}, client(fork).c, cfg), /not settled/);
+    // No createBlock recorded (and no known players): the zero struct itself is refused, not taken as "0 joined".
+    await assert.rejects(chainEntrants(1n, { known: [], fromBlock: null }, {}, client(fork).c, cfg), /not settled/);
+    // Once the settled block passes the joins, the full entrant set comes back.
+    const later = { ...fork, finalized: { number: 1_050n, timestamp: START + 400n }, head: 1_114n };
+    assert.equal((await chainEntrants(1n, { known: [A, B], fromBlock: createdAt }, {}, client(later).c, cfg)).length, 3);
   });
 });

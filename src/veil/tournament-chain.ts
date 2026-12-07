@@ -195,8 +195,14 @@ export async function chainEntrants(
   // startTime, so from that block on the set can no longer change. Reading "latest" from a lagging RPC could
   // miss a last-second join, seat a bracket without that paid entrant, and sign a result they cannot win.
   const head = await settledBlock(client);
+  // The settled block can sit BEFORE the create tx (a "finalized" tag that lags, head - depth on a young fork, or a
+  // tournament created minutes before its start). There, getTournament returns the zero struct: startTime 0 passes
+  // the time check and joined 0 matches an empty scan, which used to read as "0 entrants" and refund a full
+  // tournament as underfilled. Treat both as "not settled yet" (retry), never as an empty tournament.
+  if (opts.fromBlock && head.number < opts.fromBlock) throw new Error("joins are not settled on chain yet (settled block precedes the create tx)");
   const onChain = await readChainTournament(chainTid, client, cfg, head.number);
   if (!onChain) throw new Error("tournament not found on chain");
+  if (onChain.status === 0 || onChain.startTime === 0n) throw new Error("joins are not settled on chain yet (tournament absent at the settled block)");
   if (head.timestamp < onChain.startTime) throw new Error("joins are not settled on chain yet");
   const known = (opts.known ?? []).map((w) => w.toLowerCase());
   if (known.length === onChain.joined) {

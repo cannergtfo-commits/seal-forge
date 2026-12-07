@@ -204,11 +204,13 @@ export class TourneyBusy extends Error {
   }
 }
 
+// Expiry is written and compared on the DATABASE clock (now()), so a process with a skewed wall clock can neither
+// write an already-expired lease nor steal a live one early (round-2 hardening).
 async function withLease<T>(sql: Sql, id: string, job: () => Promise<T>): Promise<T> {
   const holder = `${HOLDER}:${(leaseSeq += 1)}`;
   for (let attempt = 0; attempt < 60; attempt += 1) {
     const got = await sql<{ holder: string }>`insert into veil_tournament_locks (id, holder, expires_at)
-        values (${id}, ${holder}, ${new Date(Date.now() + LEASE_MS).toISOString()})
+        values (${id}, ${holder}, now() + make_interval(secs => ${LEASE_MS / 1000}))
       on conflict (id) do update set holder = excluded.holder, expires_at = excluded.expires_at
         where veil_tournament_locks.expires_at < now()
       returning holder`;
@@ -503,6 +505,17 @@ async function tickLocked(sql: Sql, id: string, hooks: TickHooks): Promise<void>
       }
       // Only on-chain entrants can win a paid bracket.
       const chainSet = new Set(onChain);
+      // Fail-safe (round-2 flake): every paid player row was verified on chain (join tx log or isEntrant), and an
+      // escrow join cannot be undone while the tournament is open. If the chain set would underfill the bracket while
+      // verified joiners are missing from it, the read is uncertain (e.g. a settled block from before the joins), so
+      // postpone instead of refunding. A lone ghost row is still dropped when the chain set fills the bracket. Past
+      // the play window the escrow refunds every entrant on its own, so the row follows it.
+      if (onChain.length < row.min_players && wallets.some((w) => !chainSet.has(lower(w)))) {
+        if (now >= startAt + row.play_hours * 3_600_000) {
+          await sql`update veil_tournaments set status = 'refund', note = 'expired', updated_at = now() where id = ${id} and status = 'open'`;
+        }
+        return;
+      }
       wallets = [...new Set([...wallets, ...onChain])].filter((w) => chainSet.has(w));
     }
     if (wallets.length < row.min_players) {
