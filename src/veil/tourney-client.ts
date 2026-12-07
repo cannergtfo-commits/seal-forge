@@ -12,7 +12,7 @@ import { TOURNEY_ABI } from "./tournament-abi";
 import type { ChainArgs, TourneyDetail, TourneySummary } from "./tournaments";
 
 export type { ChainArgs, TourneyDetail, TourneySummary };
-export type TourneyConfig = { paid: boolean; escrow: string | null; chainId: number; bzb: string; cards: string[] };
+export type TourneyConfig = { paid: boolean; feeBps: number; escrow: string | null; chainId: number; bzb: string; cards: string[] };
 
 const API = "/api/veilforge/tournament";
 

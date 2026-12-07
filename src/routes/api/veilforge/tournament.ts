@@ -3,7 +3,7 @@ import { isHex } from "viem";
 import { getSql } from "@/lib/db";
 import { profileByToken } from "@/veil/accounts";
 import { ASHEN_NFT, BLAZAR_NFT, BZB, CARDS_NFT, KAGE_NFT } from "@/veil/deployed";
-import { escrowClient, escrowConfig, isEntrantOnChain, readChainTournament, signerMatches, verifyCreateTx, verifyJoinTx } from "@/veil/tournament-chain";
+import { escrowClient, escrowConfig, escrowFeeBps, isEntrantOnChain, readChainTournament, signerMatches, verifyCreateTx, verifyJoinTx } from "@/veil/tournament-chain";
 import { sweep, tickHooks } from "@/veil/tournament-server";
 import {
   cancelTournament,
@@ -14,6 +14,7 @@ import {
   leaveTournament,
   listTournaments,
   rawStatus,
+  setPlatformFeeBps,
   tick,
   tournamentDetail,
 } from "@/veil/tournaments";
@@ -30,6 +31,8 @@ async function viewer(token: unknown): Promise<{ wallet: string; name: string } 
 async function paidLive(): Promise<{ escrow: string; chainId: number } | null> {
   const cfg = escrowConfig();
   if (!cfg) return null;
+  const fee = await escrowFeeBps();
+  if (fee !== null) setPlatformFeeBps(fee);
   return (await signerMatches()) ? { escrow: cfg.escrow, chainId: cfg.chainId } : null;
 }
 
@@ -49,6 +52,7 @@ export const Route = createFileRoute("/api/veilforge/tournament")({
           const live = await paidLive();
           return Response.json({
             paid: Boolean(live),
+            feeBps: live ? (await escrowFeeBps()) ?? 0 : 0,
             escrow: live?.escrow ?? null,
             chainId: live?.chainId ?? 137,
             bzb: BZB,
@@ -57,6 +61,7 @@ export const Route = createFileRoute("/api/veilforge/tournament")({
         }
         const me = await viewer(url.searchParams.get("token"));
         const id = url.searchParams.get("id") ?? "";
+        await paidLive().catch(() => null); // keeps the cached platform fee current for pool figures
         if (id) {
           if (!ID.test(id)) return Response.json({ error: "That tournament is gone." }, { status: 404 });
           await tick(await getSql(), id, tickHooks()).catch((error) => console.error("[tourney] tick", error));

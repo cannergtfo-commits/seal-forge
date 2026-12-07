@@ -150,6 +150,12 @@ export type TourneyDetail = TourneySummary & {
 
 const lower = (wallet: string) => wallet.toLowerCase();
 
+/** Platform fee (bps) of the configured escrow, taken from buy-ins at payout. Set by the route from the chain. */
+let platformFeeBps = 0;
+export function setPlatformFeeBps(bps: number): void {
+  if (Number.isInteger(bps) && bps >= 0 && bps <= 500) platformFeeBps = bps;
+}
+
 function iso(value: unknown): string | null {
   if (value instanceof Date) return value.toISOString();
   if (typeof value === "string" && value) {
@@ -482,10 +488,12 @@ async function tickLocked(sql: Sql, id: string, hooks: TickHooks): Promise<void>
     }
   }
 
-  if (row.status === "done" && paid && !row.result_sig && row.chain_tid && hooks.sign) {
+  // Re-derived on every tick (local, deterministic): if the results signer key was rotated, unposted
+  // results are re-signed with the new key, since the escrow only accepts the current signer.
+  if (row.status === "done" && paid && row.chain_tid && hooks.sign) {
     const winners = json<string[]>(row.winners, []);
     const sig = await hooks.sign({ chainTid: row.chain_tid }, winners).catch(() => null);
-    if (sig) await sql`update veil_tournaments set result_sig = ${sig}, updated_at = now() where id = ${id} and result_sig is null`;
+    if (sig && sig !== row.result_sig) await sql`update veil_tournaments set result_sig = ${sig}, updated_at = now() where id = ${id}`;
   }
 }
 
@@ -545,7 +553,7 @@ function summarize(row: Row, joined: number, names: Map<string, string>): Tourne
     buyIn: row.buy_in,
     guaranteed: row.guaranteed,
     buyInsToPool: row.buyins_to_pool,
-    pool: poolOf({ buyIn: BigInt(row.buy_in), guaranteed: BigInt(row.guaranteed), buyInsToPool: row.buyins_to_pool }, joined).toString(),
+    pool: poolOf({ buyIn: BigInt(row.buy_in), guaranteed: BigInt(row.guaranteed), buyInsToPool: row.buyins_to_pool }, joined, row.token === "free" ? 0 : platformFeeBps).toString(),
     size: row.size,
     sizeMode: row.size_mode,
     minPlayers: row.min_players,

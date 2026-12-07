@@ -215,6 +215,19 @@ export async function signResult(chainTid: bigint, winners: string[], cfg = escr
   });
 }
 
+/** The escrow's platform fee in basis points (immutable on chain, so cached once read). */
+let feeCache: number | null = null;
+export async function escrowFeeBps(client = escrowClient(), cfg = escrowConfig()): Promise<number | null> {
+  if (!cfg) return null;
+  if (feeCache !== null) return feeCache;
+  try {
+    feeCache = Number(await client.readContract({ address: cfg.escrow, abi: TOURNEY_ABI, functionName: "feeBps" }));
+    return feeCache;
+  } catch {
+    return null;
+  }
+}
+
 /** True when the on-chain resultsSigner is our key (checked before advertising paid tournaments). */
 let signerOk: { at: number; ok: boolean } | null = null;
 export async function signerMatches(client = escrowClient(), cfg = escrowConfig()): Promise<boolean> {

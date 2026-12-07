@@ -140,6 +140,12 @@ describe("tournament rules", () => {
   it("pool and shares match the escrow math", () => {
     assert.equal(poolOf({ buyIn: 10n, guaranteed: 5n, buyInsToPool: true }, 3), 35n);
     assert.equal(poolOf({ buyIn: 10n, guaranteed: 5n, buyInsToPool: false }, 3), 5n);
+    // 5 bps platform fee mirrors the escrow: only buy-ins, rounded down, guarantee untouched.
+    const E = 10n ** 18n;
+    assert.equal(poolOf({ buyIn: E, guaranteed: 10n * E, buyInsToPool: true }, 4, 5), 14n * E - 2n * 10n ** 15n);
+    assert.equal(poolOf({ buyIn: 999n, guaranteed: 0n, buyInsToPool: true }, 2, 5), 1998n);
+    assert.equal(poolOf({ buyIn: 1000n, guaranteed: 0n, buyInsToPool: true }, 2, 5), 1999n);
+    assert.equal(poolOf({ buyIn: 0n, guaranteed: 50n * E, buyInsToPool: true }, 3, 5), 50n * E);
     const shares = sharesOf(101n, [5_000, 2_500, 1_250, 1_250]);
     assert.equal(shares.reduce((s, v) => s + v, 0n), 101n);
     assert.deepEqual(shares, [52n, 25n, 12n, 12n]);
@@ -297,6 +303,11 @@ describe("tournament lifecycle (PGLite)", () => {
     assert.equal(d.resultSig, "0xsig");
     assert.equal(signed.length, 1);
     assert.equal(d.winners![0], final.a!.wallet);
+    // Signer key rotated before anyone posted the result: the next tick re-signs with the new key.
+    await tick(sql, made.id, { ...hooks, sign: async () => "0xnewsig", now: t0 + 18 * MIN });
+    d = (await tournamentDetail(sql, made.id, W(41)))!;
+    assert.equal(d.resultSig, "0xnewsig");
+    assert.deepEqual(d.winners, signed[0], "winners never change on re-sign");
   });
 
   it("paid: underfilled at start opens refunds; chain read failures postpone the start", async () => {

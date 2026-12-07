@@ -113,7 +113,7 @@ export function Tournaments({ onBack }: { onBack: () => void }) {
   useEffect(() => {
     void tourneyConfig()
       .then(setConfig)
-      .catch(() => setConfig({ paid: false, escrow: null, chainId: 137, bzb: "", cards: [] }));
+      .catch(() => setConfig({ paid: false, feeBps: 0, escrow: null, chainId: 137, bzb: "", cards: [] }));
   }, []);
 
   useEffect(() => {
@@ -532,7 +532,12 @@ export function CreateForm({ config, onCreated }: { config: TourneyConfig | null
   }
 
   const canNext = step === 0 ? name.trim().length >= 3 : step === 1 ? !paid || buyInWei > 0n || guaranteedWei > 0n || prizes.length > 0 || bonus.length > 0 : true;
-  const estPool = poolOf({ buyIn: buyInWei, guaranteed: guaranteedWei, buyInsToPool: toPool }, seats);
+  const feeBps = paid && config?.paid ? (config.feeBps ?? 0) : 0;
+  const estPool = poolOf({ buyIn: buyInWei, guaranteed: guaranteedWei, buyInsToPool: toPool }, seats, feeBps);
+  const feeNote =
+    feeBps > 0
+      ? ` A ${feeBps / 100}% platform fee (${feeBps} bps) is taken from buy-ins only when prizes are paid — never from a creator-funded prize pool, and never from refunds.`
+      : "";
 
   return (
     <section className="tn-panel tn-panel-brass grid gap-4">
@@ -636,7 +641,11 @@ export function CreateForm({ config, onCreated }: { config: TourneyConfig | null
                 </button>
               ))}
             </div>
-            {paid && <span className="tn-note">If every seat fills, the pool is about {formatAmount(estPool, 3)} {UNIT[token]}.</span>}
+            {paid && (
+              <span className="tn-note">
+                If every seat fills, winners share about {formatAmount(estPool, 3)} {UNIT[token]}.{feeNote}
+              </span>
+            )}
           </div>
         </div>
       )}
@@ -673,7 +682,7 @@ export function CreateForm({ config, onCreated }: { config: TourneyConfig | null
               <p className="text-sm text-bone">What your wallet will ask you to sign:</p>
               <TxSteps steps={steps.length ? steps : txPlan().map((label) => ({ label, state: "todo" }))} />
               <p className="tn-note">
-                {GAS_NOTE} Approvals let the escrow take only what you set here. Funds sit in the escrow: you can cancel before the start for a full refund to everyone, and if the bracket does not fill or no result lands in time, everyone refunds and you reclaim your prize.
+                {GAS_NOTE} Approvals let the escrow take only what you set here. Funds sit in the escrow: you can cancel before the start for a full refund to everyone, and if the bracket does not fill or no result lands in time, everyone refunds and you reclaim your prize.{feeNote}
               </p>
             </>
           ) : (
@@ -992,7 +1001,7 @@ export function TourneyView({ id, config, onBack, onPlay }: { id: string; config
                 <>
                   <p className="tn-note">
                     {paid
-                      ? `${t.token === "bzb" && BigInt(t.buyIn) > 0n ? "Two steps: approve the exact buy-in, then join." : "One transaction: join and pay."} ${GAS_NOTE} Your buy-in is held by the escrow, not the host.`
+                      ? `${t.token === "bzb" && BigInt(t.buyIn) > 0n ? "Two steps: approve the exact buy-in, then join." : "One transaction: join and pay."} ${GAS_NOTE} Your buy-in is held by the escrow, not the host.${config?.feeBps ? ` A ${config.feeBps / 100}% platform fee comes out of buy-ins only when prizes are paid — refunds are always 100%.` : ""}`
                       : "Free to join. No transactions."}
                   </p>
                   <TxSteps steps={steps} />
