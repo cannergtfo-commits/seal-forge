@@ -65,3 +65,39 @@ contract Reenterer {
         }
     }
 }
+
+/// @dev A winner whose ERC-1155 receive hook tries to re-enter the escrow (claim, cancel, refund).
+contract CardReenterer {
+    address public escrow;
+    uint256 public target;
+    uint8 public mode; // 0 accept, 1 re-enter claim, 2 revert outright
+    bool public reentered;
+
+    constructor(address escrow_) {
+        escrow = escrow_;
+    }
+
+    function setMode(uint8 m) external {
+        mode = m;
+    }
+
+    function joinT(uint256 id) external payable {
+        target = id;
+        IEscrowLike(escrow).join{value: msg.value}(id);
+    }
+
+    function claimT(uint256 id) external {
+        IEscrowLike(escrow).claim(id);
+    }
+
+    receive() external payable {}
+
+    function onERC1155Received(address, address, uint256, uint256, bytes calldata) external returns (bytes4) {
+        if (mode == 2) revert("no cards");
+        if (mode == 1 && !reentered) {
+            reentered = true;
+            IEscrowLike(escrow).claim(target); // must hit the reentrancy guard
+        }
+        return this.onERC1155Received.selector;
+    }
+}

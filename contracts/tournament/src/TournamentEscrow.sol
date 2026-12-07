@@ -340,22 +340,23 @@ contract TournamentEscrow is ReentrancyGuard, EIP712, Ownable2Step {
         Tournament storage t = _t[id];
         if (t.status != Status.Finalized) revert NotOpen();
         address[] storage winners = _winners[id];
-        uint256 total;
-        bool any;
         uint256 places = winners.length;
+        uint256 total = 0;
+        uint256 mine = 0; // bitmask of the places paid in this call (places <= 8)
+        // Effects first for every place, then all transfers (checks-effects-interactions).
         for (uint256 p = 0; p < places; p++) {
             if (winners[p] != msg.sender || placeClaimed[id][p]) continue;
             placeClaimed[id][p] = true;
-            any = true;
+            mine |= 1 << p;
             uint256 amount = shareOf(id, p);
             total += amount;
             emit PrizeClaimed(id, msg.sender, p, amount);
-            CardPrize[] storage cards = _cards[id];
-            for (uint256 c = 0; c < cards.length; c++) {
-                if (cards[c].place == p) _sendCard(cards[c].nft, msg.sender, cards[c].id, cards[c].amount);
-            }
         }
-        if (!any) revert NothingToClaim();
+        if (mine == 0) revert NothingToClaim();
+        CardPrize[] storage cards = _cards[id];
+        for (uint256 c = 0; c < cards.length; c++) {
+            if (mine & (1 << cards[c].place) != 0) _sendCard(cards[c].nft, msg.sender, cards[c].id, cards[c].amount);
+        }
         _pay(t.token, msg.sender, total);
     }
 

@@ -4,7 +4,7 @@ pragma solidity 0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {TournamentEscrow} from "../src/TournamentEscrow.sol";
 import {VeilCards} from "@seal-forge/VeilCards.sol";
-import {MockBzB, FeeToken, Reenterer, IEscrowLike} from "./mocks/Mocks.sol";
+import {MockBzB, FeeToken, Reenterer, IEscrowLike, CardReenterer} from "./mocks/Mocks.sol";
 
 contract TournamentEscrowTest is Test {
     TournamentEscrow escrow;
@@ -694,6 +694,172 @@ contract TournamentEscrowTest is Test {
         bad.claimT(id);
         assertEq(address(escrow).balance, 2 ether);
         assertFalse(escrow.placeClaimed(id, 0));
+    }
+
+    /* ---------------------------------------------------------------- security review */
+
+    function test_timestampEdges() public {
+        uint256 id = _create(_cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000)), 0);
+        (TournamentEscrow.Tournament memory t,,,,) = escrow.getTournament(id);
+        vm.warp(t.startTime - 1);
+        _joinPol(id, 2, 1 ether); // last second is still open
+        address[] memory early = _w1(players[0]);
+        bytes memory earlySig = _sign(signerKey, id, early);
+        vm.expectRevert(TournamentEscrow.BadResult.selector);
+        escrow.finalize(id, early, earlySig); // not before start
+        vm.warp(t.startTime);
+        vm.prank(players[2]);
+        vm.expectRevert(TournamentEscrow.JoinClosed.selector);
+        escrow.join{value: 1 ether}(id);
+        assertFalse(escrow.isRefundable(id));
+        vm.warp(uint256(t.startTime) + t.playWindow); // window closed: refunds, no result
+        assertTrue(escrow.isRefundable(id));
+        address[] memory w = _w1(players[0]);
+        bytes memory sig = _sign(signerKey, id, w);
+        vm.expectRevert(TournamentEscrow.BadResult.selector);
+        escrow.finalize(id, w, sig);
+        vm.warp(uint256(t.startTime) + t.playWindow - 1); // one second earlier the result still lands
+        escrow.finalize(id, w, sig);
+        assertFalse(escrow.isRefundable(id));
+    }
+
+    function test_cancelSignature_scopedToTournamentAndSigner() public {
+        uint256 a = _create(_cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000)), 0);
+        uint256 b = _create(_cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000)), 0);
+        bytes memory sigA = _cancelSig(signerKey, a);
+        vm.expectRevert(TournamentEscrow.BadSignature.selector);
+        escrow.cancelWithSignature(b, sigA);
+        bytes memory sigNew = _cancelSig(0xB0B, a);
+        address next = vm.addr(0xB0B);
+        vm.prank(owner);
+        escrow.setResultsSigner(next);
+        vm.expectRevert(TournamentEscrow.BadSignature.selector);
+        escrow.cancelWithSignature(a, sigA); // retired signer's cancel is dead
+        escrow.cancelWithSignature(a, sigNew);
+        vm.expectRevert(TournamentEscrow.NotOpen.selector);
+        escrow.cancelWithSignature(a, sigNew); // one-shot
+    }
+
+    function test_malleableHighSSignatureRejected() public {
+        uint256 id = _create(_cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000)), 0);
+        _joinPol(id, 2, 1 ether);
+        _start();
+        address[] memory w = _w1(players[0]);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, escrow.resultDigest(id, w));
+        uint256 n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+        bytes memory flipped = abi.encodePacked(r, bytes32(n - uint256(s)), v == 27 ? uint8(28) : uint8(27));
+        vm.expectRevert(TournamentEscrow.BadSignature.selector);
+        escrow.finalize(id, w, flipped);
+        vm.expectRevert(TournamentEscrow.BadSignature.selector);
+        escrow.finalize(id, w, abi.encodePacked(r, s)); // 64-byte compact form refused too
+        escrow.finalize(id, w, abi.encodePacked(r, s, v));
+    }
+
+    function _cardCup(address winnerA) internal returns (uint256 id) {
+        TournamentEscrow.Config memory c = _cfg(address(0), 1 ether, 0, 4, 2, true, _split2(7_000, 3_000));
+        TournamentEscrow.CardPrize[] memory prizes = new TournamentEscrow.CardPrize[](1);
+        prizes[0] = TournamentEscrow.CardPrize({nft: address(cards), id: 1, amount: 1, place: 0});
+        vm.startPrank(creator);
+        cards.setApprovalForAll(address(escrow), true);
+        id = escrow.createTournament(c, prizes, _noBonus());
+        vm.stopPrank();
+        CardReenterer(payable(winnerA)).joinT{value: 1 ether}(id);
+        _joinPol(id, 1, 1 ether);
+        _start();
+        address[] memory w = _w2(winnerA, players[0]);
+        escrow.finalize(id, w, _sign(signerKey, id, w));
+    }
+
+    function test_cardHookReentryBlocked_andOnlyHurtsItself() public {
+        CardReenterer bad = new CardReenterer(address(escrow));
+        vm.deal(address(this), 10 ether);
+        uint256 id = _cardCup(address(bad));
+        bad.setMode(1);
+        vm.expectRevert(); // ReentrancyGuardReentrantCall bubbles through the card transfer
+        bad.claimT(id);
+        assertFalse(escrow.placeClaimed(id, 0));
+        // Runner-up is unaffected by the champion's hostile hook.
+        uint256 before = players[0].balance;
+        vm.prank(players[0]);
+        escrow.claim(id);
+        assertEq(players[0].balance - before, 0.6 ether);
+        // A hook that refuses cards blocks only its own prize; once it accepts, it claims normally.
+        bad.setMode(2);
+        vm.expectRevert();
+        bad.claimT(id);
+        bad.setMode(0);
+        bad.claimT(id);
+        assertEq(address(bad).balance, 1.4 ether);
+        assertEq(cards.balanceOf(address(bad), 1), 1);
+        assertEq(address(escrow).balance, 0);
+    }
+
+    function test_nativeAndBzbAccountingAreSeparate() public {
+        uint256 pol = _create(_cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000)), 0);
+        vm.startPrank(creator);
+        bzb.approve(address(escrow), 5 ether);
+        uint256 z = escrow.createTournament(_cfg(address(bzb), 2 ether, 5 ether, 4, 2, true, _split(10_000)), _noCards(), _noBonus());
+        vm.stopPrank();
+        _joinPol(pol, 2, 1 ether);
+        _joinBzb(z, 2, 2 ether);
+        vm.prank(players[3]);
+        vm.expectRevert(TournamentEscrow.BadValue.selector);
+        escrow.join{value: 1 ether}(z); // POL can't pay a BzB seat
+        assertEq(address(escrow).balance, 2 ether);
+        assertEq(bzb.balanceOf(address(escrow)), 9 ether);
+        _start();
+        bytes memory polSig = _sign(signerKey, pol, _w1(players[1]));
+        escrow.finalize(pol, _w1(players[1]), polSig);
+        vm.prank(players[1]);
+        escrow.claim(pol);
+        assertEq(address(escrow).balance, 0);
+        assertEq(bzb.balanceOf(address(escrow)), 9 ether, "BzB untouched by a POL payout");
+    }
+
+    function test_forcedEtherDoesNotChangePayouts() public {
+        uint256 id = _create(_cfg(address(0), 1 ether, 0, 4, 2, true, _split(10_000)), 0);
+        _joinPol(id, 2, 1 ether);
+        vm.deal(address(escrow), address(escrow).balance + 5 ether); // selfdestruct-style forced send
+        _start();
+        escrow.finalize(id, _w1(players[0]), _sign(signerKey, id, _w1(players[0])));
+        assertEq(escrow.shareOf(id, 0), 2 ether);
+        vm.prank(players[0]);
+        escrow.claim(id);
+        assertEq(address(escrow).balance, 5 ether, "stray POL stays put (documented: unrecoverable by design)");
+    }
+
+    function test_fullBracket64_gasBounded() public {
+        TournamentEscrow.Config memory c = _cfg(address(0), 0.01 ether, 0, 64, 4, true, new uint16[](4));
+        c.splitBps[0] = 5_000;
+        c.splitBps[1] = 2_500;
+        c.splitBps[2] = 1_250;
+        c.splitBps[3] = 1_250;
+        uint256 id = _create(c, 0);
+        address[] memory many = new address[](64);
+        for (uint256 i = 0; i < 64; i++) {
+            many[i] = address(uint160(0x9000 + i));
+            vm.deal(many[i], 1 ether);
+            vm.prank(many[i]);
+            escrow.join{value: 0.01 ether}(id);
+        }
+        vm.deal(address(0x9999), 1 ether);
+        vm.prank(address(0x9999));
+        vm.expectRevert(TournamentEscrow.Full.selector);
+        escrow.join{value: 0.01 ether}(id);
+        _start();
+        address[] memory w = new address[](4);
+        for (uint256 i = 0; i < 4; i++) w[i] = many[60 + i];
+        bytes memory sig = _sign(signerKey, id, w);
+        uint256 g = gasleft();
+        escrow.finalize(id, w, sig);
+        assertLt(g - gasleft(), 400_000, "finalize does not scale with joiners");
+        for (uint256 i = 0; i < 4; i++) {
+            vm.prank(w[i]);
+            g = gasleft();
+            escrow.claim(id);
+            assertLt(g - gasleft(), 150_000);
+        }
+        assertEq(address(escrow).balance, 0);
     }
 
     /* ---------------------------------------------------------------- fuzz */
