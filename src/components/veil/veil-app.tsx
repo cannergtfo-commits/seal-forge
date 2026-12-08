@@ -28,7 +28,8 @@ import { findAnyPendingPack, reserveSealedPack, settleSealedPack, waitForPackMin
 import { PackMintGate, packShopLocked, type PackMintPhase } from "@/components/veil/pack-mint";
 import { armPackScore, type PackScore } from "@/veil/pack-score";
 import { startMatch, type Match } from "@/veil/logic";
-import { metadataFor, useVault } from "@/veil/store";
+import { useVault } from "@/veil/store";
+import { BinderMetaPanel } from "@/components/veil/binder-meta";
 import { ASHEN_PACKS, KAGE_PACKS } from "@/veil/deployed";
 import { isApk } from "@/veil/shell";
 import { readSession } from "@/veil/session";
@@ -704,7 +705,6 @@ function Binder({
         return false;
       }
     });
-  const meta = picked ? metadataFor(picked) : null;
 
   return (
     <>
@@ -740,16 +740,7 @@ function Binder({
             ))}
           </div>
         )}
-        {meta && picked && counts.has(picked) && (
-          <div className="mt-4 rounded-md border border-line bg-panel p-3">
-            <p className="text-sm font-medium">{meta.name}</p>
-            <p className="mt-1 text-xs text-ash">
-              Token #{meta.attributes.find((item) => item.trait_type === "Token ID")?.value} · {counts.get(picked)} held
-              {meta.attributes.find((item) => item.trait_type === "Set") ? ` · ${meta.attributes.find((item) => item.trait_type === "Set")?.value}` : ""}
-            </p>
-            <pre className="mt-3 overflow-x-auto font-mono text-xs leading-relaxed text-ash">{JSON.stringify(meta, null, 2)}</pre>
-          </div>
-        )}
+        {picked && counts.has(picked) && <BinderMetaPanel defId={picked} held={counts.get(picked) ?? null} owner={address ?? null} />}
       </main>
     </>
   );
