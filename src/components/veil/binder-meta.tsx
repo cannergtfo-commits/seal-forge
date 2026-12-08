@@ -156,32 +156,6 @@ export function BinderMetaPanel({
                 </div>
               ))}
             </div>
-            {view.printed.length > 0 && (
-              <details className="bm-printed">
-                <summary>The NFT's printed metadata shows older values</summary>
-                <table className="bm-printed-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Field</th>
-                      <th scope="col">Printed on NFT</th>
-                      <th scope="col">In game now</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {view.printed.map((row) => (
-                      <tr key={row.field}>
-                        <th scope="row">{row.label}</th>
-                        <td>{row.printed}</td>
-                        <td>{row.current}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <p className="bm-note">
-                  NFT metadata is frozen and can't change. The in-game card is what you play with.
-                </p>
-              </details>
-            )}
           </div>
         </div>
       </div>
@@ -224,7 +198,7 @@ export function BinderMetaPanel({
 
       {raw && (
         <details className="bm-raw">
-          <summary>View raw</summary>
+          <summary>View raw data</summary>
           <pre>{raw}</pre>
         </details>
       )}

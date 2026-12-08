@@ -65,18 +65,6 @@ describe("binder metadata view", () => {
     assert.equal(view.held, null);
   });
 
-  it("lists where the frozen NFT print differs from the game card", () => {
-    const card = CARDS.find((item) => item.id === "shot");
-    assert.ok(card);
-    const rows = binderMetaView(card).printed;
-    assert.ok(
-      rows.some(
-        (row) =>
-          row.field === "name" && row.printed === "Precise Shot" && row.current === "True Bolt",
-      ),
-    );
-  });
-
   it("formats ids and addresses for display", () => {
     assert.equal(shortHex(OWNER), "0x82C7…EDD1");
     assert.equal(shortHex(null), "—");

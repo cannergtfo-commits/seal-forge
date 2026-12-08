@@ -329,14 +329,6 @@
   color: var(--color-ash);
 }
 
-/* Printed-on-NFT comparison */
-.bm-printed {
-  margin-top: 0.8rem;
-  border-radius: 0.5rem;
-  background: rgb(6 7 10 / 45%);
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 6%);
-}
-.bm-printed > summary,
 .bm-raw > summary {
   cursor: pointer;
   list-style: none;
@@ -344,11 +336,9 @@
   font-size: 0.78rem;
   color: var(--color-ash);
 }
-.bm-printed > summary::-webkit-details-marker,
 .bm-raw > summary::-webkit-details-marker {
   display: none;
 }
-.bm-printed > summary::before,
 .bm-raw > summary::before {
   content: "▸";
   display: inline-block;
@@ -356,42 +346,8 @@
   color: var(--color-brass);
   transition: transform 0.15s ease;
 }
-.bm-printed[open] > summary::before,
 .bm-raw[open] > summary::before {
   transform: rotate(90deg);
-}
-.bm-printed-table {
-  width: calc(100% - 1.5rem);
-  table-layout: fixed;
-  margin: 0 0.75rem 0.5rem;
-  border-collapse: collapse;
-  font-size: 0.8rem;
-}
-.bm-printed-table th,
-.bm-printed-table td {
-  padding: 0.35rem 0.4rem;
-  text-align: left;
-  vertical-align: top;
-  border-top: 1px solid rgb(255 255 255 / 6%);
-  font-weight: 400;
-}
-.bm-printed-table thead th {
-  font-size: 0.64rem;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--color-ash);
-  border-top: 0;
-}
-.bm-printed-table th:first-child {
-  width: 4.5rem;
-}
-.bm-printed-table tbody th {
-  color: var(--color-ash);
-}
-.bm-note {
-  margin: 0 0.75rem 0.65rem;
-  font-size: 0.72rem;
-  color: var(--color-ash);
 }
 
 /* On-chain rows */

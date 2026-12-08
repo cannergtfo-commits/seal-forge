@@ -3,8 +3,8 @@
  * it reads the in-game card data and the pinned contract addresses already in
  * the bundle. It never fetches metadata, ownership or balances from chain.
  *
- * Card stats (cost / attack / health) and rules text are game data. The NFT's
- * own metadata is frozen on chain and can be older; `printedDiff()` says where.
+ * Everything the panel shows (name, traits, cost / attack / health, text) comes
+ * from the game card data.
  */
 import { FACTIONS, schoolOf, type CardDef, type Faction } from "@/veil/cards";
 import {
@@ -16,13 +16,10 @@ import {
   type Pill,
 } from "@/veil/card-meta";
 import { ASHEN_NFT, BLAZAR_NFT, CARDS_NFT, KAGE_NFT } from "@/veil/deployed";
-import { printedDiff, type PrintedField } from "@/veil/printed";
 
 export const POLYGONSCAN = "https://polygonscan.com";
 
 export type Trait = { label: string; value: string; faction?: Faction };
-
-export type PrintedRow = { field: PrintedField; label: string; printed: string; current: string };
 
 export type BinderMetaView = {
   name: string;
@@ -43,7 +40,6 @@ export type BinderMetaView = {
   contract: string | null;
   owner: string | null;
   held: number | null;
-  printed: PrintedRow[];
 };
 
 const EDITION_NAMES: Record<string, string> = {
@@ -51,14 +47,6 @@ const EDITION_NAMES: Record<string, string> = {
   blazar: "Blazar",
   kage: "Kage",
   ashen: "Ashen",
-};
-
-const PRINTED_LABELS: Record<PrintedField, string> = {
-  name: "Name",
-  text: "Text",
-  cost: "Cost",
-  atk: "Attack",
-  hp: "Health",
 };
 
 /** The NFT edition contract that holds this card. Pinned addresses, no lookup. */
@@ -136,13 +124,6 @@ export function binderMetaView(
     );
   }
 
-  const printed: PrintedRow[] = printedDiff(card).map((item) => ({
-    field: item.field,
-    label: PRINTED_LABELS[item.field],
-    printed: String(item.printed),
-    current: String(item.current),
-  }));
-
   return {
     name: card.name,
     text: card.text,
@@ -161,6 +142,5 @@ export function binderMetaView(
     contract: editionContract(card.edition),
     owner: isHexAddress(opts.owner) ? opts.owner : null,
     held: opts.held != null && Number.isFinite(opts.held) ? opts.held : null,
-    printed,
   };
 }
