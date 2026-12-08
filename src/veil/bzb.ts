@@ -1,5 +1,6 @@
 import { BZB } from "./deployed";
-import { polLabel, polygonClient } from "./pol";
+import { polLabel } from "./pol";
+import { readClient } from "./read-rpc";
 
 const PAIR = "0x6ccd623a2002f5198f7acd94011af1be0a193307" as const;
 const USDC_PAIR = "0x6e7a5FAFcec6BB1e78bAE2A1F0B612012BF14827" as const;
@@ -32,10 +33,10 @@ function usd(value: number): string {
 
 export async function readBzb(address: `0x${string}` | null): Promise<BzbQuote> {
   const [reserves, usdReserves, raw] = await Promise.all([
-    polygonClient.readContract({ address: PAIR, abi: pairAbi, functionName: "getReserves" }),
-    polygonClient.readContract({ address: USDC_PAIR, abi: pairAbi, functionName: "getReserves" }),
+    readClient.readContract({ address: PAIR, abi: pairAbi, functionName: "getReserves" }),
+    readClient.readContract({ address: USDC_PAIR, abi: pairAbi, functionName: "getReserves" }),
     address
-      ? polygonClient.readContract({ address: BZB, abi: erc20, functionName: "balanceOf", args: [address] })
+      ? readClient.readContract({ address: BZB, abi: erc20, functionName: "balanceOf", args: [address] })
       : Promise.resolve(0n),
   ]);
   const pol = Number(reserves[0]) / 1e18;

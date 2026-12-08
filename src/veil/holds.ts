@@ -1,10 +1,8 @@
-import { createPublicClient, http, isAddress } from "viem";
-import { polygon } from "viem/chains";
+import { isAddress } from "viem";
 import { CARDS } from "./cards";
 import { ASHEN_NFT, BLAZAR_NFT, CARDS_NFT, KAGE_NFT } from "./deployed";
 import { deckFits } from "./ranks";
-
-const client = createPublicClient({ chain: polygon, transport: http("https://polygon-bor-rpc.publicnode.com") });
+import { readClient } from "./read-rpc";
 
 const balanceAbi = [
   {
@@ -26,7 +24,9 @@ function nftOf(edition: string): `0x${string}` | "" {
   return CARDS_NFT;
 }
 
-export async function veilBalances(address: `0x${string}`): Promise<number[]> {
+export type CardReader = { multicall: (args: { contracts: any[]; allowFailure: false }) => Promise<unknown[]> };
+
+export async function veilBalances(address: `0x${string}`, reader: CardReader = readClient as unknown as CardReader): Promise<number[]> {
   const contracts = CARDS.flatMap((card) => {
     const token = nftOf(card.edition);
     if (!token || !isAddress(token)) return [];
@@ -40,7 +40,10 @@ export async function veilBalances(address: `0x${string}`): Promise<number[]> {
     ];
   });
   if (!contracts.length) return CARDS.map(() => 0);
-  const rows = await client.multicall({ contracts, allowFailure: true });
+  // allowFailure must stay false: viem turns a rejected RPC request (429, 403, timeout)
+  // into failed rows, and a failed row used to read as "owns 0", so a rate-limited
+  // wallet looked empty. Now any failed read throws and callers show a retryable error.
+  const rows = await reader.multicall({ contracts, allowFailure: false });
   const balances = CARDS.map(() => 0);
   let cursor = 0;
   CARDS.forEach((card, index) => {
@@ -48,7 +51,7 @@ export async function veilBalances(address: `0x${string}`): Promise<number[]> {
     if (!token || !isAddress(token)) return;
     const row = rows[cursor];
     cursor += 1;
-    balances[index] = row?.status === "success" ? Number(row.result) : 0;
+    balances[index] = Number(row ?? 0);
   });
   return balances;
 }
