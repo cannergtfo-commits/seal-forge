@@ -33,6 +33,7 @@ export function DeckForge({ onBack }: { onBack: () => void }) {
   const [session, setSession] = useState<AccountSession | null>(null);
   const [owned, setOwned] = useState<Owned[]>([]);
   const [holdState, setHoldState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [holdTry, setHoldTry] = useState(0);
   const [deck, setDeck] = useState<string[]>([]);
   const [deckName, setDeckName] = useState("");
   const [seal, setSeal] = useState<Exclude<Faction, "veil"> | null>(null);
@@ -93,7 +94,7 @@ export function DeckForge({ onBack }: { onBack: () => void }) {
     return () => {
       cancel = true;
     };
-  }, [address]);
+  }, [address, holdTry]);
 
   useEffect(() => {
     if (isApk()) {
@@ -411,6 +412,11 @@ export function DeckForge({ onBack }: { onBack: () => void }) {
             {block ?? (sealed.ok ? (sealed.seal === "veil" ? "Unbound deck. Plays in any seal. Ready to seal." : `${SEALS.find((item) => item.id === sealed.seal)?.name ?? "Seal"} deck. Ready to seal.`) : "Empty forge.")}
             {!session && deckLegal ? " Sign-in opens when you seal." : ""}
           </p>
+          {holdState === "error" && (
+            <button type="button" className="veil-btn mt-2" onClick={() => setHoldTry((value) => value + 1)}>
+              Try reading cards again
+            </button>
+          )}
           {notice && <p className="mt-2 text-sm text-brass">{notice}</p>}
           <div className="deck-row mt-2">
             {deck.length === 0 && <div className="veil-slot deck-row-slot" aria-hidden />}
@@ -439,7 +445,7 @@ export function DeckForge({ onBack }: { onBack: () => void }) {
         </section>
         <section>
           <h2 className="text-sm tracking-widest text-brass">{seal ? (showUnbound ? "OWNED · SEAL AND UNBOUND" : "OWNED") : "OWNED"}</h2>
-          {seal && pool.length === 0 && <p className="mt-3 text-sm text-ash">No owned cards in this view. Open a pack, or turn Unbound on if you hold those.</p>}
+          {seal && holdState === "ready" && pool.length === 0 && <p className="mt-3 text-sm text-ash">No owned cards in this view. Open a pack, or turn Unbound on if you hold those.</p>}
           <div className="veil-grid mt-3">
             {pool.map((card) => {
               const balance = balances.get(card.id) ?? 0;
